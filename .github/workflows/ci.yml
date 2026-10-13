@@ -26,6 +26,7 @@ jobs:
           - examples/serverless-framework
           - examples/aws-sam
           - examples/aws-cdk
+          - examples/aws-lambda-web-functions
         include:
           # msw 3 and vitest 5 need Node.js 22
           - project_dir: examples/react-msw
