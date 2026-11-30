@@ -522,7 +522,12 @@ export class OpenAPIValidator<D extends Document = Document> {
    * @param object An object for which to remove cycles
    */
   private static decycle(object: any): any {
-    const objects = new WeakMap(); // object to path mappings
+    const objects = new WeakMap(); // objects in the current recursion stack
+    const identifiedObjects = new WeakMap(); // first path of objects with schema identifiers
+    const hasSchemaIdentifier = (value: any): boolean =>
+      typeof value.$id === 'string' ||
+      typeof value.$anchor === 'string' ||
+      typeof value.$dynamicAnchor === 'string';
     return (function derez(value, path) {
       // The derez function recurses through the object, producing the deep copy.
 
@@ -541,13 +546,22 @@ export class OpenAPIValidator<D extends Document = Document> {
         !(value instanceof RegExp) &&
         !(value instanceof String)
       ) {
-        // If the value is an object or array, look to see if we have already
-        // encountered it. If so, return a {"$ref":PATH} object. This uses an
-        // ES6 WeakMap.
+        // If the value is an object or array, look to see if it is an ancestor.
+        // Shared objects that are not cycles are copied normally, because a
+        // $ref can only replace a schema, not an arbitrary container such as a
+        // properties map.
 
         oldPath = objects.get(value);
         if (oldPath !== undefined) {
           return { $ref: oldPath };
+        }
+
+        if (hasSchemaIdentifier(value)) {
+          const identifiedPath = identifiedObjects.get(value);
+          if (identifiedPath !== undefined) {
+            return { $ref: identifiedPath };
+          }
+          identifiedObjects.set(value, path);
         }
 
         // Otherwise, accumulate the unique value and its path.
@@ -568,6 +582,7 @@ export class OpenAPIValidator<D extends Document = Document> {
             nu[name] = derez(value[name], path + '/' + name);
           });
         }
+        objects.delete(value);
         return nu;
       }
       return value;

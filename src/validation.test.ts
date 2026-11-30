@@ -1971,4 +1971,62 @@ describe('OpenAPIValidator', () => {
       });
     });
   });
+
+  describe('.compileSchema', () => {
+    test('deep-copies shared non-cyclic objects instead of emitting $ref', () => {
+      const sharedProperties = { foo: { type: 'string' } };
+      const schema = {
+        type: 'object',
+        additionalProperties: false,
+        required: ['first', 'second'],
+        properties: {
+          first: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['foo'],
+            properties: sharedProperties,
+          },
+          second: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['foo'],
+            properties: sharedProperties,
+          },
+        },
+      };
+
+      const validate = OpenAPIValidator.compileSchema(new Ajv({ strict: false }), schema);
+
+      expect(validate({ first: { foo: 'a' }, second: { foo: 'b' } })).toBe(true);
+      expect(validate({ first: { foo: 'a' }, second: { foo: 42 } })).toBe(false);
+    });
+
+    test('preserves shared schema objects with $id', () => {
+      const shared = {
+        $id: 'https://example.test/shared-schema',
+        type: 'object',
+        properties: { foo: { type: 'string' } },
+      };
+      const schema = {
+        type: 'object',
+        properties: { first: shared, second: shared },
+      };
+
+      expect(() => OpenAPIValidator.compileSchema(new Ajv({ strict: false }), schema)).not.toThrow();
+    });
+
+    test('preserves shared schema objects with $anchor', () => {
+      const shared = {
+        $anchor: 'shared-schema',
+        type: 'object',
+        properties: { foo: { type: 'string' } },
+      };
+      const schema = {
+        type: 'object',
+        properties: { first: shared, second: shared },
+      };
+
+      expect(() => OpenAPIValidator.compileSchema(new Ajv({ strict: false }), schema)).not.toThrow();
+    });
+  });
 });
