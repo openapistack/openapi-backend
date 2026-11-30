@@ -2001,6 +2001,23 @@ describe('OpenAPIValidator', () => {
       expect(validate({ first: { foo: 'a' }, second: { foo: 42 } })).toBe(false);
     });
 
+    test('deep-copies shared non-cyclic arrays instead of emitting $ref', () => {
+      const sharedRequired = ['foo'];
+      const sharedAllOf = [{ type: 'object', properties: { foo: { type: 'string' } } }];
+      const schema = {
+        type: 'object',
+        properties: {
+          first: { type: 'object', required: sharedRequired, allOf: sharedAllOf },
+          second: { type: 'object', required: sharedRequired, allOf: sharedAllOf },
+        },
+      };
+
+      const validate = OpenAPIValidator.compileSchema(new Ajv({ strict: false }), schema);
+
+      expect(validate({ first: { foo: 'a' }, second: { foo: 'b' } })).toBe(true);
+      expect(validate({ first: { foo: 'a' }, second: {} })).toBe(false);
+    });
+
     test('preserves shared schema objects with $id', () => {
       const shared = {
         $id: 'https://example.test/shared-schema',

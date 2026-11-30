@@ -11,6 +11,24 @@ import { PickVersionElement, SetMatchType } from './backend';
 // alias Document to OpenAPIV3_1.Document
 type Document = OpenAPIV3_1.Document | OpenAPIV3.Document;
 
+type DecycleContext = 'schema' | 'schemaMap' | 'schemaArray' | 'data' | 'dependencies';
+
+const schemaValueKeys = new Set([
+  'additionalItems',
+  'additionalProperties',
+  'contains',
+  'contentSchema',
+  'else',
+  'if',
+  'not',
+  'propertyNames',
+  'then',
+  'unevaluatedItems',
+  'unevaluatedProperties',
+]);
+const schemaMapKeys = new Set(['$defs', 'definitions', 'dependentSchemas', 'patternProperties', 'properties']);
+const schemaArrayKeys = new Set(['allOf', 'anyOf', 'oneOf', 'prefixItems']);
+
 /**
  * The output object for validationRequest. Contains the results for validation
  *
@@ -522,71 +540,70 @@ export class OpenAPIValidator<D extends Document = Document> {
    * @param object An object for which to remove cycles
    */
   private static decycle(object: any): any {
-    const objects = new WeakMap(); // objects in the current recursion stack
-    const identifiedObjects = new WeakMap(); // first path of objects with schema identifiers
-    const hasSchemaIdentifier = (value: any): boolean =>
-      typeof value.$id === 'string' ||
-      typeof value.$anchor === 'string' ||
-      typeof value.$dynamicAnchor === 'string';
-    return (function derez(value, path) {
-      // The derez function recurses through the object, producing the deep copy.
+    const ancestors = new WeakMap<object, string>();
+    const schemaPaths = new WeakMap<object, string>();
 
-      let oldPath; // The path of an earlier occurance of value
-      let nu: any; // The new object or array
+    const childContext = (key: string, value: any): DecycleContext => {
+      if (schemaValueKeys.has(key)) return 'schema';
+      if (schemaMapKeys.has(key)) return 'schemaMap';
+      if (schemaArrayKeys.has(key)) return 'schemaArray';
+      if (key === 'items') return Array.isArray(value) ? 'schemaArray' : 'schema';
+      if (key === 'dependencies') return 'dependencies';
+      return 'data';
+    };
 
-      // typeof null === "object", so go on if this value is really an object but not
-      // one of the weird builtin objects.
-
+    const derez = (value: any, path: string, context: DecycleContext): any => {
       if (
-        typeof value === 'object' &&
-        value !== null &&
-        !(value instanceof Boolean) &&
-        !(value instanceof Date) &&
-        !(value instanceof Number) &&
-        !(value instanceof RegExp) &&
-        !(value instanceof String)
+        typeof value !== 'object' ||
+        value === null ||
+        value instanceof Boolean ||
+        value instanceof Date ||
+        value instanceof Number ||
+        value instanceof RegExp ||
+        value instanceof String
       ) {
-        // If the value is an object or array, look to see if it is an ancestor.
-        // Shared objects that are not cycles are copied normally, because a
-        // $ref can only replace a schema, not an arbitrary container such as a
-        // properties map.
-
-        oldPath = objects.get(value);
-        if (oldPath !== undefined) {
-          return { $ref: oldPath };
-        }
-
-        if (hasSchemaIdentifier(value)) {
-          const identifiedPath = identifiedObjects.get(value);
-          if (identifiedPath !== undefined) {
-            return { $ref: identifiedPath };
-          }
-          identifiedObjects.set(value, path);
-        }
-
-        // Otherwise, accumulate the unique value and its path.
-
-        objects.set(value, path);
-
-        // If it is an array, replicate the array.
-
-        if (Array.isArray(value)) {
-          nu = [];
-          value.forEach((element, i) => {
-            nu[i] = derez(element, path + '/' + i);
-          });
-        } else {
-          // If it is an object, replicate the object.
-          nu = {};
-          Object.keys(value).forEach((name) => {
-            nu[name] = derez(value[name], path + '/' + name);
-          });
-        }
-        objects.delete(value);
-        return nu;
+        return value;
       }
-      return value;
-    })(object, '#');
+
+      if (context === 'schema') {
+        const schemaPath = schemaPaths.get(value);
+        if (schemaPath !== undefined) {
+          return { $ref: schemaPath };
+        }
+        schemaPaths.set(value, path);
+      } else {
+        const ancestorPath = ancestors.get(value);
+        if (ancestorPath !== undefined) {
+          return { $ref: ancestorPath };
+        }
+      }
+
+      ancestors.set(value, path);
+
+      let nu: any;
+      if (Array.isArray(value)) {
+        const elementContext: DecycleContext = context === 'schemaArray' ? 'schema' : 'data';
+        nu = value.map((element, i) => derez(element, path + '/' + i, elementContext));
+      } else {
+        nu = {};
+        Object.keys(value).forEach((name) => {
+          let contextForChild: DecycleContext = 'data';
+          if (context === 'schema') {
+            contextForChild = childContext(name, value[name]);
+          } else if (context === 'schemaMap' || context === 'schemaArray') {
+            contextForChild = 'schema';
+          } else if (context === 'dependencies') {
+            contextForChild = Array.isArray(value[name]) ? 'data' : 'schema';
+          }
+          nu[name] = derez(value[name], path + '/' + name, contextForChild);
+        });
+      }
+
+      ancestors.delete(value);
+      return nu;
+    };
+
+    return derez(object, '#', 'schema');
   }
 
   /**
