@@ -421,7 +421,8 @@ api.mockResponseForOperation('getPetById'); // => { status: 200, mock: { id: 1, 
 ```
 
 Response headers are mocked too. Each header defined on the response is mocked from its `example`, the first of its
-`examples`, or its `schema`. Headers with none of these are left out, and `Content-Type` is skipped:
+`examples`, or its `schema`. Headers with none of these are left out, and `Content-Type` is skipped. Object values are
+serialized with the `simple` style, e.g. `role,admin` (or `role=admin` with `explode: true`):
 ```yaml
 responses:
   200:

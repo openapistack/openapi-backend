@@ -20,6 +20,7 @@ import { mock, SchemaLike } from 'mock-json-schema';
 import type { OpenAPIBackend, Context, SetMatchType } from './backend';
 import type { Operation, Request as BackendRequest } from './router';
 import { OpenAPIValidator, ValidationContext } from './validation';
+import OpenAPIUtils from './utils';
 
 type ParameterObject = OpenAPIV3.ParameterObject | OpenAPIV3_1.ParameterObject;
 type ResponseObject = OpenAPIV3.ResponseObject | OpenAPIV3_1.ResponseObject;
@@ -628,24 +629,6 @@ function serializeQuery(query: { [name: string]: unknown } | undefined, paramete
   return pairs.join('&');
 }
 
-/**
- * Header parameters use the simple style: arrays and objects are sent as comma separated values
- */
-function serializeSimple(value: unknown, explode = false): string {
-  if (Array.isArray(value)) {
-    return value.map((item) => serializeSimple(item)).join(',');
-  }
-  if (_.isPlainObject(value)) {
-    const entries = Object.entries(value as object);
-    return explode
-      ? entries.map(([key, val]) => `${key}=${serializeSimple(val)}`).join(',')
-      : _.flatten(entries)
-          .map((item) => serializeSimple(item))
-          .join(',');
-  }
-  return String(value);
-}
-
 function normalizeHeaders(headers: TestRequest['headers'] = {}, operation?: Operation) {
   const parameters = ((operation?.parameters || []) as ParameterObject[]).filter((param) => param.in === 'header');
   const normalized: { [name: string]: string } = {};
@@ -654,7 +637,7 @@ function normalizeHeaders(headers: TestRequest['headers'] = {}, operation?: Oper
       continue;
     }
     const parameter = parameters.find((param) => param.name.toLowerCase() === name.toLowerCase());
-    normalized[name.toLowerCase()] = serializeSimple(value, parameter?.explode);
+    normalized[name.toLowerCase()] = OpenAPIUtils.serializeSimple(value, parameter?.explode);
   }
   return normalized;
 }
@@ -662,7 +645,7 @@ function normalizeHeaders(headers: TestRequest['headers'] = {}, operation?: Oper
 function serializeCookies(cookies: TestRequest['cookies'] = {}) {
   return Object.entries(cookies)
     .filter(([, value]) => value !== undefined)
-    .map(([name, value]) => `${name}=${encodeURIComponent(serializeSimple(value))}`)
+    .map(([name, value]) => `${name}=${encodeURIComponent(OpenAPIUtils.serializeSimple(value))}`)
     .join('; ');
 }
 

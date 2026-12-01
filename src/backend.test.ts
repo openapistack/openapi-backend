@@ -1344,6 +1344,14 @@ describe('OpenAPIBackend', () => {
                   },
                   content: { 'application/json': { example: [{ id: 1 }] } },
                 },
+                201: {
+                  description: 'object headers',
+                  headers: {
+                    'X-Role': { schema: { type: 'object' }, example: { role: 'admin', id: 1 } },
+                    'X-Role-Exploded': { schema: { type: 'object' }, explode: true, example: { role: 'admin', id: 1 } },
+                    'X-Generated': { schema: { type: 'object', properties: { id: { type: 'integer', enum: [5] } } } },
+                  },
+                },
                 204: {
                   description: 'no content',
                   headers: { 'X-Total-Count': { schema: { type: 'integer', enum: [42] } } },
@@ -1374,6 +1382,15 @@ describe('OpenAPIBackend', () => {
           'X-Trace-Id': 'trace-1',
           'X-Zero': 0,
           'X-External': 'from-schema',
+        });
+      });
+
+      test('serializes object headers with the simple style', () => {
+        const { headers } = api.mockResponseForOperation('getPets', { code: 201 });
+        expect(headers).toEqual({
+          'X-Role': 'role,admin,id,1',
+          'X-Role-Exploded': 'role=admin,id=1',
+          'X-Generated': 'id,5',
         });
       });
 

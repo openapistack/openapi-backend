@@ -676,6 +676,7 @@ export class OpenAPIBackend<D extends Document = Document> {
    *
    * Uses the example of the header, the first of its examples, or a value generated from its schema.
    * Headers that have none of these are omitted. Content-Type is skipped, as the spec says it must be ignored.
+   * Object values are serialized with the simple style, e.g. { role: 'admin' } => 'role,admin'.
    *
    * @param {object} headerDefinitions - the headers object of a response
    * @returns {{ [name: string]: any }} mocked headers by name
@@ -695,6 +696,9 @@ export class OpenAPIBackend<D extends Document = Document> {
       }
       if (value === undefined && header.schema) {
         value = mock(header.schema as SchemaLike);
+      }
+      if (_.isPlainObject(value)) {
+        value = OpenAPIUtils.serializeSimple(value, header.explode);
       }
       if (value !== undefined) {
         headers[name] = value;
