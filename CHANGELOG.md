@@ -4,6 +4,19 @@ All notable changes to openapi-backend. This project follows [Semantic Versionin
 
 New entries are drafted by an AI model from the merged pull requests and commits when a version tag is pushed, checked by a script, and published here and on [GitHub Releases](https://github.com/openapistack/openapi-backend/releases) by [`release.yml`](.github/workflows/release.yml). Releases before 5.16.0 are listed in the [tags](https://github.com/openapistack/openapi-backend/tags).
 
+## [5.26.1](https://github.com/openapistack/openapi-backend/compare/5.26.0...5.26.1) - 2026-12-01
+
+This release fixes two validation bugs: schemas that reuse the same object no longer fail to compile, and operation parameters now override path item parameters.
+
+### Fixed
+
+- Schemas that reuse the same non-cyclic object, such as a shared `properties` map or shared `required` and `allOf` arrays, no longer fail Ajv compilation with `must be object,boolean`. True cycles are still handled with `$ref` ([#1067](https://github.com/openapistack/openapi-backend/pull/1067), thanks [@PStarH](https://github.com/PStarH))
+- Operation-level parameters now override path item parameters with the same `in` and `name`. Header names are compared case-insensitively. Previously the path item's schema and `required` flag took precedence in validation and in test client example requests ([#1061](https://github.com/openapistack/openapi-backend/pull/1061), thanks [@bardrop](https://github.com/bardrop))
+
+### Dependencies
+
+- Lockfile and development dependency updates ([#1058](https://github.com/openapistack/openapi-backend/pull/1058), [#1059](https://github.com/openapistack/openapi-backend/pull/1059), [#1060](https://github.com/openapistack/openapi-backend/pull/1060)).
+
 ## [5.26.0](https://github.com/openapistack/openapi-backend/compare/5.25.0...5.26.0) - 2026-11-22
 
 This release fixes validation of array-typed path and header parameters.
