@@ -8,7 +8,6 @@
 [![npm downloads](https://img.shields.io/npm/dw/openapi-backend.svg)](https://www.npmjs.com/package/openapi-backend)
 ![npm type definitions](https://img.shields.io/npm/types/openapi-backend.svg)
 [![SBOM](https://img.shields.io/badge/SBOM-CycloneDX-blue)](https://github.com/openapistack/openapi-backend/blob/main/sbom/openapi-backend.cdx.json)
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/openapistack/openapi-backend)
 [![Buy me a coffee](https://img.shields.io/badge/donate-buy%20me%20a%20coffee-orange)](https://buymeacoff.ee/anttiviljami)
 
 <p align="center"><b>Build, Validate, Route, Authenticate, and Mock using OpenAPI definitions.</b></p>
