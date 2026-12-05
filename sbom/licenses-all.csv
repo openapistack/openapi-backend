@@ -82,7 +82,7 @@
 "cookie@0.7.2","MIT","https://github.com/jshttp/cookie"
 "cookie@1.1.1","MIT","https://github.com/jshttp/cookie"
 "cookie@2.0.2","MIT","https://github.com/jshttp/cookie"
-"cross-spawn@7.0.6","MIT","https://github.com/moxystudio/node-cross-spawn"
+"cross-spawn@7.1.2","MIT","https://github.com/moxystudio/node-cross-spawn"
 "debug@4.4.3","MIT","https://github.com/debug-js/debug"
 "deep-is@0.1.4","MIT","https://github.com/thlorenz/deep-is"
 "depd@2.0.0","MIT","https://github.com/dougwilson/nodejs-depd"

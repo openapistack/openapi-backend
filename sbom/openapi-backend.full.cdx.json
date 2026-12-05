@@ -3,9 +3,9 @@
   "bomFormat": "CycloneDX",
   "specVersion": "1.7",
   "version": 1,
-  "serialNumber": "urn:uuid:8d7c6613-afd4-4a5d-a3a9-b6a142acf46d",
+  "serialNumber": "urn:uuid:c6f46426-dfe1-44be-b989-7c15a894a878",
   "metadata": {
-    "timestamp": "2026-12-01T07:29:25.114Z",
+    "timestamp": "2026-12-05T16:15:16.176Z",
     "tools": {
       "components": [
         {
@@ -3821,8 +3821,8 @@
     {
       "type": "library",
       "name": "cross-spawn",
-      "version": "7.0.6",
-      "bom-ref": "openapi-backend@5.26.1|cross-spawn@7.0.6",
+      "version": "7.1.2",
+      "bom-ref": "openapi-backend@5.26.1|cross-spawn@7.1.2",
       "author": "André Cruz",
       "description": "Cross platform child_process#spawn and child_process#spawnSync",
       "licenses": [
@@ -3833,7 +3833,7 @@
           }
         }
       ],
-      "purl": "pkg:npm/cross-spawn@7.0.6",
+      "purl": "pkg:npm/cross-spawn@7.1.2",
       "externalReferences": [
         {
           "url": "git+ssh://git@github.com/moxystudio/node-cross-spawn.git",
@@ -3851,12 +3851,12 @@
           "comment": "as detected from PackageJson property \"bugs.url\""
         },
         {
-          "url": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.0.6.tgz",
+          "url": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.1.2.tgz",
           "type": "distribution",
           "hashes": [
             {
               "alg": "SHA-512",
-              "content": "b95d903963f69d6ceccb668ca7c69189b862f5d9731791e0879487681f4e893184c834e2249cb1d2ecb9d505ddc966ed00736e6b85c9cd429c6b73b3294777bc"
+              "content": "f013cadabfac2960bcb038a74702f0ac532ada55d3041c33618101f4b882ce77ccbab3a2e053af41f96add738b186f873dd3125697be93fb3debe02d0c43a03e"
             }
           ],
           "comment": "as detected from npm-ls property \"resolved\" and property \"integrity\""
@@ -16541,7 +16541,7 @@
         "openapi-backend@5.26.1|@ungap/structured-clone@1.4.0",
         "openapi-backend@5.26.1|eslint@8.57.1|ajv@6.15.0",
         "openapi-backend@5.26.1|chalk@4.1.1",
-        "openapi-backend@5.26.1|cross-spawn@7.0.6",
+        "openapi-backend@5.26.1|cross-spawn@7.1.2",
         "openapi-backend@5.26.1|debug@4.4.3",
         "openapi-backend@5.26.1|doctrine@3.0.0",
         "openapi-backend@5.26.1|eslint@8.57.1|escape-string-regexp@4.0.0",
@@ -16918,7 +16918,7 @@
       ]
     },
     {
-      "ref": "openapi-backend@5.26.1|cross-spawn@7.0.6",
+      "ref": "openapi-backend@5.26.1|cross-spawn@7.1.2",
       "dependsOn": [
         "openapi-backend@5.26.1|path-key@3.1.1",
         "openapi-backend@5.26.1|shebang-command@2.0.0",
