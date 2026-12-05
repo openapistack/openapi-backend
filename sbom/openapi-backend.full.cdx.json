@@ -3,9 +3,9 @@
   "bomFormat": "CycloneDX",
   "specVersion": "1.7",
   "version": 1,
-  "serialNumber": "urn:uuid:c6f46426-dfe1-44be-b989-7c15a894a878",
+  "serialNumber": "urn:uuid:80b12710-bf9c-4da5-8f02-f16c06d43c09",
   "metadata": {
-    "timestamp": "2026-12-05T16:15:16.176Z",
+    "timestamp": "2026-12-05T16:17:04.019Z",
     "tools": {
       "components": [
         {
@@ -2738,8 +2738,8 @@
         {
           "type": "library",
           "name": "minimatch",
-          "version": "11.0.9",
-          "bom-ref": "openapi-backend@5.26.1|@typescript-eslint/typescript-estree@8.73.0|minimatch@11.0.9",
+          "version": "11.0.10",
+          "bom-ref": "openapi-backend@5.26.1|@typescript-eslint/typescript-estree@8.73.0|minimatch@11.0.10",
           "author": "Isaac Z. Schlueter",
           "description": "a glob matcher in javascript",
           "licenses": [
@@ -2750,7 +2750,7 @@
               }
             }
           ],
-          "purl": "pkg:npm/minimatch@11.0.9",
+          "purl": "pkg:npm/minimatch@11.0.10",
           "externalReferences": [
             {
               "url": "git+ssh://git@github.com/isaacs/minimatch.git",
@@ -2768,12 +2768,12 @@
               "comment": "as detected from PackageJson property \"bugs.url\""
             },
             {
-              "url": "https://registry.npmjs.org/minimatch/-/minimatch-11.0.9.tgz",
+              "url": "https://registry.npmjs.org/minimatch/-/minimatch-11.0.10.tgz",
               "type": "distribution",
               "hashes": [
                 {
                   "alg": "SHA-512",
-                  "content": "2821647f28ea7ab3654acb6396120635720a64603fe8ee15e1196167e0ecafadb548f3f0d26ce5ca913d0fd64ea0f89579f1c80fe8fbfd7b8c325a9f0ff17ad1"
+                  "content": "2f7fdc8e143913a95fb74542a7fda63b721cef8467bad2b2debcfb886c29ffac3584a70edbada0dab6df69c172c3a7818a0e4e748d27bb93e9b80d3f590b3d4f"
                 }
               ],
               "comment": "as detected from npm-ls property \"resolved\" and property \"integrity\""
@@ -16806,7 +16806,7 @@
         "openapi-backend@5.26.1|@typescript-eslint/types@8.73.0",
         "openapi-backend@5.26.1|@typescript-eslint/visitor-keys@8.73.0",
         "openapi-backend@5.26.1|debug@4.4.3",
-        "openapi-backend@5.26.1|@typescript-eslint/typescript-estree@8.73.0|minimatch@11.0.9",
+        "openapi-backend@5.26.1|@typescript-eslint/typescript-estree@8.73.0|minimatch@11.0.10",
         "openapi-backend@5.26.1|semver@7.8.6",
         "openapi-backend@5.26.1|tinyglobby@0.2.17",
         "openapi-backend@5.26.1|ts-api-utils@2.5.0",
@@ -16814,7 +16814,7 @@
       ]
     },
     {
-      "ref": "openapi-backend@5.26.1|@typescript-eslint/typescript-estree@8.73.0|minimatch@11.0.9",
+      "ref": "openapi-backend@5.26.1|@typescript-eslint/typescript-estree@8.73.0|minimatch@11.0.10",
       "dependsOn": [
         "openapi-backend@5.26.1|@isaacs/nonrecursive-glob-match@1.1.0",
         "openapi-backend@5.26.1|@typescript-eslint/typescript-estree@8.73.0|brace-expansion@5.0.13"
