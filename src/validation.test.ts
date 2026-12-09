@@ -629,6 +629,62 @@ describe.each([{}, { lazyCompileValidators: true }])('OpenAPIValidator with opts
       });
     });
 
+    describe('spaceDelimited and pipeDelimited query params without explode', () => {
+      const validator = new OpenAPIValidator({
+        definition: {
+          ...meta,
+          paths: {
+            '/pets': {
+              get: {
+                operationId: 'getPets',
+                responses: { 200: { description: 'ok' } },
+                parameters: [
+                  {
+                    name: 'ids',
+                    in: 'query',
+                    style: 'pipeDelimited',
+                    schema: { type: 'array', items: { type: 'integer' } },
+                  },
+                  {
+                    name: 'tags',
+                    in: 'query',
+                    style: 'spaceDelimited',
+                    schema: { type: 'array', items: { type: 'string', enum: ['a', 'b'] } },
+                  },
+                ],
+              },
+            },
+          },
+        },
+        ...constructorOpts,
+      });
+
+      test('passes validation for GET /pets?ids=1|2|3', async () => {
+        const valid = validator.validateRequest({ path: '/pets?ids=1|2|3', method: 'get', headers });
+        expect(valid.errors).toBeFalsy();
+      });
+
+      test('passes validation for GET /pets?tags=a%20b', async () => {
+        const valid = validator.validateRequest({ path: '/pets?tags=a%20b', method: 'get', headers });
+        expect(valid.errors).toBeFalsy();
+      });
+
+      test('passes validation for GET /pets?ids=1&ids=2', async () => {
+        const valid = validator.validateRequest({ path: '/pets?ids=1&ids=2', method: 'get', headers });
+        expect(valid.errors).toBeFalsy();
+      });
+
+      test('fails validation for GET /pets?ids=1|x', async () => {
+        const valid = validator.validateRequest({ path: '/pets?ids=1|x', method: 'get', headers });
+        expect(valid.errors).toHaveLength(1);
+      });
+
+      test('fails validation for GET /pets?tags=a%20c', async () => {
+        const valid = validator.validateRequest({ path: '/pets?tags=a%20c', method: 'get', headers });
+        expect(valid.errors).toHaveLength(1);
+      });
+    });
+
     describe('request payloads', () => {
       let validator: OpenAPIValidator;
       const petSchema: OpenAPIV3_1.SchemaObject = {

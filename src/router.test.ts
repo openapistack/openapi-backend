@@ -386,6 +386,41 @@ describe('OpenAPIRouter', () => {
       expect(parsedRequest.query).toEqual({ limit: ['10', '20'] });
     });
 
+    test.each([
+      ['spaceDelimited', '/pets?limit=10%2020'],
+      ['pipeDelimited', '/pets?limit=10|20'],
+    ])('parses query string arrays when style=%s and explode is not set', (style, path) => {
+      const request = { path, method: 'get', headers };
+      const operation = api.getOperation('createPet')!;
+      operation.parameters = [
+        {
+          in: 'query',
+          name: 'limit',
+          style,
+          schema: { type: 'array', items: { type: 'integer' } },
+        },
+      ];
+
+      const parsedRequest = api.parseRequest(request, operation);
+      expect(parsedRequest.query).toEqual({ limit: ['10', '20'] });
+    });
+
+    test('does not split query strings when style=pipeDelimited, explode is not set and the schema is not an array', () => {
+      const request = { path: '/pets?name=a|b', method: 'get', headers };
+      const operation = api.getOperation('createPet')!;
+      operation.parameters = [
+        {
+          in: 'query',
+          name: 'name',
+          style: 'pipeDelimited',
+          schema: { type: 'string' },
+        },
+      ];
+
+      const parsedRequest = api.parseRequest(request, operation);
+      expect(parsedRequest.query).toEqual({ name: 'a|b' });
+    });
+
     test('parses already-coerced array query param with multiple string elements', () => {
       const request = { path: '/pets', query: { keywords: ['hello', 'world'] }, method: 'get', headers };
       const operation = api.getOperation('createPet')!;
