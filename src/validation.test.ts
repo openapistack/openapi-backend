@@ -1,6 +1,6 @@
 import Ajv from 'ajv';
 import { OpenAPIRouter, OpenAPIValidator } from './index';
-import { OpenAPIV3_1 } from 'openapi-types';
+import { OpenAPIV3, OpenAPIV3_1 } from 'openapi-types';
 import { SchemaLike } from 'mock-json-schema';
 import { SetMatchType } from './backend';
 import * as path from 'path';
@@ -906,6 +906,99 @@ describe.each([{}, { lazyCompileValidators: true }])('OpenAPIValidator with opts
           },
         });
         expect(valid.errors).toBeFalsy();
+      });
+    });
+
+    describe('OpenAPI 3.0 nullable without type', () => {
+      let validator: OpenAPIValidator;
+      const ownerSchema: OpenAPIV3.SchemaObject = {
+        type: 'object',
+        properties: {
+          name: {
+            type: 'string',
+          },
+        },
+      };
+      const petSchema: OpenAPIV3.SchemaObject = {
+        type: 'object',
+        properties: {
+          name: {
+            nullable: true,
+          },
+          tag: {
+            nullable: false,
+          },
+          age: {
+            type: 'integer',
+            nullable: true,
+          },
+          owner: {
+            allOf: [ownerSchema, { nullable: true }],
+          },
+        },
+      };
+      beforeAll(() => {
+        validator = new OpenAPIValidator({
+          definition: {
+            openapi: '3.0.3',
+            info: {
+              title: 'api',
+              version: '1.0.0',
+            },
+            paths: {
+              '/pets': {
+                post: {
+                  operationId: 'createPet',
+                  responses: { 200: { description: 'ok' } },
+                  requestBody: {
+                    content: {
+                      'application/json': {
+                        schema: petSchema,
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          ...constructorOpts,
+        });
+      });
+
+      test.each([[null], ['Garfield'], [1]])('accepts %s for a property with nullable and no type', (name: unknown) => {
+        const valid = validator.validateRequest({ path: '/pets', method: 'post', headers, body: { name } });
+        expect(valid.errors).toBeFalsy();
+      });
+
+      test('accepts any value for a property with nullable: false and no type', async () => {
+        const valid = validator.validateRequest({ path: '/pets', method: 'post', headers, body: { tag: 'cat' } });
+        expect(valid.errors).toBeFalsy();
+      });
+
+      test('still accepts null for a property with nullable and type', async () => {
+        const valid = validator.validateRequest({ path: '/pets', method: 'post', headers, body: { age: null } });
+        expect(valid.errors).toBeFalsy();
+      });
+
+      test('still rejects other types for a property with nullable and type', async () => {
+        const valid = validator.validateRequest({ path: '/pets', method: 'post', headers, body: { age: 'old' } });
+        expect(valid.errors).toHaveLength(1);
+      });
+
+      test('validates an allOf with a nullable-only branch against its typed branch', async () => {
+        const valid = validator.validateRequest({
+          path: '/pets',
+          method: 'post',
+          headers,
+          body: { owner: { name: 'Jon' } },
+        });
+        expect(valid.errors).toBeFalsy();
+      });
+
+      // OpenAPI 3.0.3: nullable adds null only "if type is explicitly defined within the same Schema Object"
+      test('rejects null for an allOf whose only nullable branch has no type', async () => {
+        const valid = validator.validateRequest({ path: '/pets', method: 'post', headers, body: { owner: null } });
+        expect(valid.errors).toHaveLength(1);
       });
     });
   });
@@ -2044,6 +2137,23 @@ describe('OpenAPIValidator', () => {
       };
 
       expect(() => OpenAPIValidator.compileSchema(new Ajv({ strict: false }), schema)).not.toThrow();
+    });
+
+    test('ignores nullable without type but keeps properties and values named nullable', () => {
+      const schema = {
+        type: 'object',
+        properties: {
+          nullable: { type: 'boolean' },
+          name: { nullable: true },
+          flags: { enum: [{ nullable: true }] },
+        },
+      };
+
+      const validate = OpenAPIValidator.compileSchema(new Ajv({ strict: false }), schema);
+
+      expect(validate({ nullable: true, name: null, flags: { nullable: true } })).toBe(true);
+      expect(validate({ nullable: 'yes' })).toBe(false);
+      expect(validate({ flags: {} })).toBe(false);
     });
   });
 });

@@ -140,6 +140,40 @@ describe('OpenAPIBackend', () => {
     expect(api.router.getOperations()).toHaveLength(8);
   });
 
+  test('can be initalised with an OpenAPI 3.0 document using nullable without type', async () => {
+    const api = new OpenAPIBackend({
+      definition: {
+        openapi: '3.0.3',
+        info: meta.info,
+        paths: {
+          '/pets': {
+            post: {
+              operationId: 'createPet',
+              responses,
+              requestBody: {
+                content: {
+                  'application/json': {
+                    schema: {
+                      type: 'object',
+                      properties: {
+                        name: {
+                          nullable: true,
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      strict: true,
+    });
+    await api.init();
+    expect(api.initialized).toEqual(true);
+  });
+
   test('exposes deprecated initalized alias for backwards compatibility', async () => {
     const api = new OpenAPIBackend({ definition, strict: true });
     expect(api.initalized).toBeFalsy();
