@@ -439,6 +439,11 @@ export class OpenAPIRouter<D extends Document = Document> {
               if (typeof value !== 'string') {
                 continue;
               }
+              if (isDelimitedArray(parameter)) {
+                // commas are part of the items here, only the delimiter of the style separates them
+                query[queryParam] = value.split(parameter.style === 'pipeDelimited' ? /\||%7C/ : / |%20/);
+                continue;
+              }
               let decoded = value.replace(/%2C/g, ',');
               if (parameter.style === 'spaceDelimited') {
                 decoded = decoded.replace(/ /g, ',').replace(/%20/g, ',');

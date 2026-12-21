@@ -405,6 +405,29 @@ describe('OpenAPIRouter', () => {
       expect(parsedRequest.query).toEqual({ limit: ['10', '20'] });
     });
 
+    test.each([
+      ['spaceDelimited', '/pets?tags=a,b', ['a,b']],
+      ['spaceDelimited', '/pets?tags=a%2Cb%20c', ['a,b', 'c']],
+      ['spaceDelimited', '/pets?tags=a|b%20c', ['a|b', 'c']],
+      ['pipeDelimited', '/pets?tags=a,b', ['a,b']],
+      ['pipeDelimited', '/pets?tags=a%2Cb|c', ['a,b', 'c']],
+      ['pipeDelimited', '/pets?tags=a%20b%7Cc', ['a b', 'c']],
+    ])('splits only on the delimiter when style=%s, explode is not set and path=%s', (style, path, expected) => {
+      const request = { path, method: 'get', headers };
+      const operation = api.getOperation('createPet')!;
+      operation.parameters = [
+        {
+          in: 'query',
+          name: 'tags',
+          style,
+          schema: { type: 'array', items: { type: 'string' } },
+        },
+      ];
+
+      const parsedRequest = api.parseRequest(request, operation);
+      expect(parsedRequest.query).toEqual({ tags: expected });
+    });
+
     test('does not split query strings when style=pipeDelimited, explode is not set and the schema is not an array', () => {
       const request = { path: '/pets?name=a|b', method: 'get', headers };
       const operation = api.getOperation('createPet')!;
