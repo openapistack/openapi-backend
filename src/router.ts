@@ -99,6 +99,18 @@ function isArraySchema(schema: unknown) {
 }
 
 /**
+ * explode defaults to false for the spaceDelimited and pipeDelimited styles, so an array query parameter that
+ * doesn't set explode is sent as one delimited value (ids=1|2|3)
+ */
+function isDelimitedArray(parameter: { style?: string; explode?: boolean; schema?: unknown }) {
+  return (
+    parameter.explode === undefined &&
+    (parameter.style === 'spaceDelimited' || parameter.style === 'pipeDelimited') &&
+    isArraySchema(parameter.schema)
+  );
+}
+
+/**
  * A parameter is identified by its location and name. Header names are case-insensitive
  */
 function parameterKey(parameter: unknown) {
@@ -416,7 +428,7 @@ export class OpenAPIRouter<D extends Document = Document> {
                   // validation reports malformed json as a parse error
                 }
               }
-            } else if (parameter.explode === false) {
+            } else if (parameter.explode === false || isDelimitedArray(parameter)) {
               // Handle parameter parsing for non-exploded arrays
               const rawValue = query[queryParam];
               if (Array.isArray(rawValue) && rawValue.length > 1) {
@@ -425,6 +437,11 @@ export class OpenAPIRouter<D extends Document = Document> {
               }
               const value = Array.isArray(rawValue) ? rawValue[0] : rawValue;
               if (typeof value !== 'string') {
+                continue;
+              }
+              if (isDelimitedArray(parameter)) {
+                // the value is already percent-decoded, so commas, %7C and %20 are part of the items here
+                query[queryParam] = value.split(parameter.style === 'pipeDelimited' ? '|' : ' ');
                 continue;
               }
               let decoded = value.replace(/%2C/g, ',');
