@@ -710,7 +710,7 @@ describe.each([{}, { lazyCompileValidators: true }])('OpenAPIValidator with opts
                     name: 'tags',
                     in: 'query',
                     style: 'spaceDelimited',
-                    schema: { type: 'array', items: { type: 'string', enum: ['a', 'b'] } },
+                    schema: { type: 'array', items: { type: 'string', enum: ['a', 'b', 'c,d'] } },
                   },
                 ],
               },
@@ -727,6 +727,11 @@ describe.each([{}, { lazyCompileValidators: true }])('OpenAPIValidator with opts
 
       test('passes validation for GET /pets?tags=a%20b', async () => {
         const valid = validator.validateRequest({ path: '/pets?tags=a%20b', method: 'get', headers });
+        expect(valid.errors).toBeFalsy();
+      });
+
+      test('passes validation for GET /pets?tags=c,d%20a', async () => {
+        const valid = validator.validateRequest({ path: '/pets?tags=c,d%20a', method: 'get', headers });
         expect(valid.errors).toBeFalsy();
       });
 
