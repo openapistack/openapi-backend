@@ -409,9 +409,11 @@ describe('OpenAPIRouter', () => {
       ['spaceDelimited', '/pets?tags=a,b', ['a,b']],
       ['spaceDelimited', '/pets?tags=a%2Cb%20c', ['a,b', 'c']],
       ['spaceDelimited', '/pets?tags=a|b%20c', ['a|b', 'c']],
+      ['spaceDelimited', '/pets?tags=a%2520b%20c', ['a%20b', 'c']],
       ['pipeDelimited', '/pets?tags=a,b', ['a,b']],
       ['pipeDelimited', '/pets?tags=a%2Cb|c', ['a,b', 'c']],
       ['pipeDelimited', '/pets?tags=a%20b%7Cc', ['a b', 'c']],
+      ['pipeDelimited', '/pets?tags=a%257Cb%7Cc', ['a%7Cb', 'c']],
     ])('splits only on the delimiter when style=%s, explode is not set and path=%s', (style, path, expected) => {
       const request = { path, method: 'get', headers };
       const operation = api.getOperation('createPet')!;

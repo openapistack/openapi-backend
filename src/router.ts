@@ -440,8 +440,8 @@ export class OpenAPIRouter<D extends Document = Document> {
                 continue;
               }
               if (isDelimitedArray(parameter)) {
-                // commas are part of the items here, only the delimiter of the style separates them
-                query[queryParam] = value.split(parameter.style === 'pipeDelimited' ? /\||%7C/ : / |%20/);
+                // the value is already percent-decoded, so commas, %7C and %20 are part of the items here
+                query[queryParam] = value.split(parameter.style === 'pipeDelimited' ? '|' : ' ');
                 continue;
               }
               let decoded = value.replace(/%2C/g, ',');
