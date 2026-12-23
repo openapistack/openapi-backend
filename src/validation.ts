@@ -524,6 +524,7 @@ export class OpenAPIValidator<D extends Document = Document> {
 
   /**
    * Compiles a schema with Ajv instance and handles circular references.
+   * Drops `nullable` from schema objects without `type`, which Ajv refuses to compile.
    *
    * @param ajv The Ajv instance
    * @param schema The schema to compile
@@ -537,6 +538,7 @@ export class OpenAPIValidator<D extends Document = Document> {
    * Produces a deep clone which replaces object reference cycles with JSONSchema refs.
    * This function is based on [cycle.js]{@link https://github.com/douglascrockford/JSON-js/blob/master/cycle.js}, which was referred by
    * the [MDN]{@link https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Errors/Cyclic_object_value}.
+   * Leaves out `nullable` from schema objects without `type`.
    * @param object An object for which to remove cycles
    */
   private static decycle(object: any): any {
@@ -587,6 +589,10 @@ export class OpenAPIValidator<D extends Document = Document> {
       } else {
         nu = {};
         Object.keys(value).forEach((name) => {
+          // OpenAPI 3.0 nullable only adds null when type is in the same schema, and Ajv throws without one
+          if (context === 'schema' && name === 'nullable' && value.type === undefined) {
+            return;
+          }
           let contextForChild: DecycleContext = 'data';
           if (context === 'schema') {
             contextForChild = childContext(name, value[name]);
