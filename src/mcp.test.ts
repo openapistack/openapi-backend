@@ -193,7 +193,9 @@ async function setup(options: McpServerOptions = {}, definition = createDefiniti
   await api.init();
 
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ type: ['application/json', 'application/*+json'] }));
+  app.use(express.urlencoded({ extended: true }));
+  app.use(express.text());
   const mcp = createMcpServer(api, { app, ...options });
   app.use('/mcp', mcp.node);
   app.use((req, res) => api.handleRequest(req as any, req, res));
@@ -418,6 +420,38 @@ describe('createMcpServer', () => {
         const res: any = await mcp.handleRequest({ method: 'POST', headers: {}, body: value });
         expect(res.body).toEqual({ jsonrpc: '2.0', id: 1, result: {} });
       }
+    });
+
+    test('M6: ids and versions that are not strings or numbers are not echoed', async () => {
+      const { mcp } = await setup();
+      const deep = JSON.parse(`${'['.repeat(20000)}${']'.repeat(20000)}`);
+      const noMethod: any = await mcp.handleRequest({
+        method: 'POST',
+        headers: {},
+        body: { jsonrpc: '2.0', id: deep },
+      });
+      expect(noMethod.status).toBe(400);
+      expect(noMethod.body.id).toBeNull();
+      const version: any = await mcp.handleRequest({
+        method: 'POST',
+        headers: { 'mcp-protocol-version': '1900-01-01' },
+        body: {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/list',
+          params: { _meta: { 'io.modelcontextprotocol/protocolVersion': deep } },
+        },
+      });
+      expect(version.status).toBe(400);
+      expect(JSON.stringify(version.body).length).toBeLessThan(500);
+
+      // the wrappers serialise whatever comes back
+      const raw = `{"jsonrpc":"2.0","id":${'['.repeat(20000)}${']'.repeat(20000)}}`;
+      const viaFetch = await mcp.fetch(new Request('https://api.example.com/mcp', { method: 'POST', body: raw }));
+      expect(viaFetch.status).toBe(400);
+      expect(((await viaFetch.json()) as any).id).toBeNull();
+      const viaLambda = await mcp.lambda({ httpMethod: 'POST', path: '/mcp', headers: {}, body: raw });
+      expect(viaLambda.statusCode).toBe(400);
     });
 
     test('M6: never rejects', async () => {
@@ -851,6 +885,39 @@ describe('createMcpServer', () => {
       expect(result.structuredContent.$defs).toEqual({ Schema1: node });
     });
 
+    test('keeps schemas whose names are taken or built in', async () => {
+      const definition = createDefinition();
+      const tree = '#/paths/~1tree/get/responses/200/content/application~1json/schema';
+      definition.components.schemas.constructor = { type: 'string', description: 'named like a built-in' };
+      definition.components.schemas.Schema1 = { type: 'integer' };
+      definition.paths['/tree'] = {
+        get: {
+          operationId: 'getTree',
+          parameters: [
+            { name: 'a', in: 'query', schema: ref('constructor') },
+            { name: 'b', in: 'query', schema: ref('Schema1') },
+          ],
+          responses: {
+            200: {
+              description: 'Tree',
+              ...json({ type: 'object', properties: { children: { type: 'array', items: { $ref: tree } } } }),
+            },
+          },
+        },
+      };
+      const { mcp } = await setup({}, definition, false);
+      const result = await callTool(mcp, 'describe_operation', { operationId: 'getTree' });
+      const defs = result.structuredContent.$defs;
+      expect(result.structuredContent.arguments.properties.query.properties).toEqual({
+        a: { $ref: '#/$defs/constructor' },
+        b: { $ref: '#/$defs/Schema1' },
+      });
+      expect(Object.keys(defs).sort()).toEqual(['Schema1', 'Schema2', 'constructor']);
+      expect(defs.constructor).toEqual({ type: 'string', description: 'named like a built-in' });
+      expect(defs.Schema1).toEqual({ type: 'integer' });
+      expect(defs.Schema2.properties.children.items).toEqual({ $ref: '#/$defs/Schema2' });
+    });
+
     test('turns nullable into a type in OpenAPI 3.0 definitions', async () => {
       const definition = createDefinition();
       definition.openapi = '3.0.3';
@@ -1159,6 +1226,216 @@ describe('createMcpServer', () => {
     });
   });
 
+  describe('what is validated is what is sent', () => {
+    // operations with a route next to a path parameter, and with bodies that are not application/json
+    const setupMore = async (options: McpServerOptions = {}) => {
+      const definition = createDefinition();
+      Object.assign(definition.paths, {
+        '/owners/{name}/profile': {
+          get: { operationId: 'getOwnerProfile', tags: ['owners'], responses: { 200: { description: 'Profile' } } },
+          parameters: [{ name: 'name', in: 'path', required: true, schema: { type: 'string' } }],
+        },
+        '/profile': {
+          'x-mcp': { access: 'none' },
+          get: { operationId: 'getAdminProfile', responses: { 200: { description: 'Not for agents' } } },
+        },
+        '/pets/{id}/patch': {
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'integer' } }],
+          patch: {
+            operationId: 'patchPet',
+            requestBody: { required: true, content: { 'application/merge-patch+json': { schema: ref('NewPet') } } },
+            responses: { 200: { description: 'Pet' } },
+          },
+        },
+        '/pets/form': {
+          post: {
+            operationId: 'createPetForm',
+            requestBody: {
+              required: true,
+              content: {
+                'application/x-www-form-urlencoded': {
+                  schema: {
+                    type: 'object',
+                    required: ['name'],
+                    additionalProperties: false,
+                    properties: { name: { type: 'string' } },
+                  },
+                },
+              },
+            },
+            responses: { 201: { description: 'Created' } },
+          },
+        },
+        '/notes': {
+          post: {
+            operationId: 'createNote',
+            requestBody: { required: true, content: { 'text/plain': { schema: { type: 'string' } } } },
+            responses: { 201: { description: 'Created' } },
+          },
+        },
+      });
+      const handled: { operationId: string; body: any; query: any }[] = [];
+      const api = new OpenAPIBackend({ definition, quick: true });
+      const respond = (c: Context, req: express.Request, res: express.Response) => {
+        handled.push({ operationId: c.operation.operationId as string, body: req.body, query: req.query });
+        return res.json({ operationId: c.operation.operationId, body: req.body });
+      };
+      api.register({
+        getOwner: respond,
+        getOwnerProfile: respond,
+        getAdminProfile: respond,
+        getPets: respond,
+        createPet: respond,
+        patchPet: respond,
+        createPetForm: respond,
+        createNote: respond,
+        notFound: (_c: Context, _req: express.Request, res: express.Response) =>
+          res.status(404).json({ outside: true }),
+      });
+      await api.init();
+      const app = express();
+      app.use(express.json({ type: ['application/json', 'application/*+json'] }));
+      app.use(express.urlencoded({ extended: true }));
+      app.use(express.text());
+      app.use((req, res) => api.handleRequest(req as any, req, res));
+      // fetch-style apps and Fastify resolve dot segments when they parse the URL
+      const viaFetch = {
+        fetch: async (request: Request) => {
+          const url = new URL(request.url);
+          const result: any = await new Promise((resolve) => {
+            const res: any = {
+              statusCode: 200,
+              status: (code: number) => ((res.statusCode = code), res),
+              json: (body: unknown) => resolve({ status: res.statusCode, body }),
+            };
+            api.handleRequest({ method: request.method, path: url.pathname + url.search, headers: {} }, {}, res);
+          });
+          return Response.json(result.body, { status: result.status });
+        },
+      };
+      return {
+        handled,
+        mcp: createMcpServer(api, { app, access: 'read-write', ...options }),
+        fetchMcp: createMcpServer(api, { app: viaFetch, access: 'read-write', ...options }),
+      };
+    };
+
+    test('M1: dot segments in path parameters reach no other route', async () => {
+      const { mcp, fetchMcp, handled } = await setupMore();
+      for (const server of [mcp, fetchMcp]) {
+        for (const name of ['..', '.', '%2e%2e', '%2E.', '.%2e']) {
+          // /owners/../profile would be /profile, an operation that is not exposed
+          const hidden = await callTool(server, 'call_read_operation', {
+            operationId: 'getOwnerProfile',
+            params: { name },
+          });
+          // /owners/.. would be /, a route outside the definition
+          const outside = await callTool(server, 'call_read_operation', { operationId: 'getOwner', params: { name } });
+          for (const result of [hidden, outside]) {
+            if (result.isError) {
+              expect(errorText(result)).toContain("can't be reached with these arguments");
+            } else {
+              // the percent sign is encoded, so the value arrives as a name
+              expect(result.structuredContent.body.operationId).toMatch(/^getOwner(Profile)?$/);
+            }
+          }
+        }
+        for (const name of ['..', '.']) {
+          const result = await callTool(server, 'call_read_operation', {
+            operationId: 'getOwnerProfile',
+            params: { name },
+          });
+          expect(errorText(result)).toContain("can't be reached with these arguments");
+        }
+      }
+      expect(handled.map((request) => request.operationId).filter((id) => !/^getOwner(Profile)?$/.test(id))).toEqual(
+        [],
+      );
+    });
+
+    test('M5: a string body is a JSON string, not JSON source', async () => {
+      const { mcp, handled } = await setupMore();
+      const source = JSON.stringify({ name: 'Odie', type: 'dog', extra: true });
+      const result = await callTool(mcp, 'call_write_operation', { operationId: 'createPet', body: source });
+      expect(errorText(result)).toContain('- body: must be object');
+      expect(handled).toEqual([]);
+    });
+
+    test('M5: form bodies are sent only in a shape parsers agree on', async () => {
+      const { mcp, handled } = await setupMore();
+      const call = (body: unknown) => callTool(mcp, 'call_write_operation', { operationId: 'createPetForm', body });
+      // a string would be sent as it is, and validated as something else
+      expect(errorText(await call('{"name":"&role=admin&name=x"}'))).toContain(
+        '"body" must be an object of form fields',
+      );
+      expect(errorText(await call({ name: 'Odie', 'role[]': 'admin' }))).toContain(
+        'Form field "role[]" can\'t be sent',
+      );
+      expect(errorText(await call({ name: { first: 'Odie' } }))).toContain('Form field "name" can\'t be sent');
+      expect(errorText(await call({ name: 'Odie', constructor: 'x' }))).toContain('Form field "constructor"');
+      expect(errorText(await call({ name: 'Odie', role: 'admin' }))).toContain('must NOT have additional properties');
+      expect(handled).toEqual([]);
+
+      const sent = await call({ name: 'O&die=1' });
+      expect(sent.structuredContent.status).toBe(200);
+      expect(handled).toEqual([{ operationId: 'createPetForm', body: { name: 'O&die=1' }, query: {} }]);
+    });
+
+    test('M5: validates JSON bodies of media types other than application/json', async () => {
+      const { mcp, handled } = await setupMore();
+      const call = (body: unknown) =>
+        callTool(mcp, 'call_write_operation', { operationId: 'patchPet', params: { id: 1 }, body });
+      expect(errorText(await call({ name: 5, type: 'dog' }))).toContain('- body.name: must be string');
+      expect(errorText(await call({ name: 'Odie', type: 'dog', role: 'admin' }))).toContain(
+        '- body.role: must NOT have additional properties',
+      );
+      expect(errorText(await call(undefined))).toContain('- body: must have required property');
+      expect(handled).toEqual([]);
+
+      const valid = await call({ name: 'Odie', type: 'dog' });
+      expect(valid.structuredContent.status).toBe(200);
+      expect(handled[0]).toMatchObject({ operationId: 'patchPet', body: { name: 'Odie', type: 'dog' } });
+    });
+
+    test('bodies of other media types are text', async () => {
+      const { mcp, handled } = await setupMore();
+      const refused = await callTool(mcp, 'call_write_operation', { operationId: 'createNote', body: { a: 1 } });
+      expect(errorText(refused)).toBe('"body" must be a string for createNote (text/plain).');
+      const sent = await callTool(mcp, 'call_write_operation', { operationId: 'createNote', body: 'hello' });
+      expect(sent.structuredContent.status).toBe(200);
+      expect(handled).toEqual([{ operationId: 'createNote', body: 'hello', query: {} }]);
+    });
+
+    test('M5: query keys that parsers drop or restructure are not sent', async () => {
+      const { mcp, handled } = await setupMore();
+      const queries: any[] = [
+        { constructor: 'evil' },
+        { toString: '1' },
+        JSON.parse('{"__proto__":"x"}'),
+        { 'limit[]': 1 },
+        { 'tags[constructor]': 'x' },
+        { tags: [{ constructor: 'x' }] },
+        { limit: { 'a[b]': 1 } },
+      ];
+      for (const query of queries) {
+        const result = await callTool(mcp, 'call_read_operation', { operationId: 'getPets', query });
+        expect(errorText(result)).toMatch(/^Query parameter ".*" can't be sent\./);
+      }
+      expect(handled).toEqual([]);
+    });
+
+    test("M6: arguments that can't be encoded are tool errors, without engine messages", async () => {
+      const { mcp } = await setupMore();
+      const surrogate = await callTool(mcp, 'call_read_operation', {
+        operationId: 'getOwner',
+        params: { name: '\ud800' },
+      });
+      expect(errorText(surrogate)).toBe("The arguments for getOwner can't be turned into a request.");
+      const missing = await callTool(mcp, 'call_read_operation', { operationId: 'getOwner' });
+      expect(errorText(missing)).toContain('Missing path parameter "name" for getOwner');
+    });
+  });
+
   describe('credentials', () => {
     test('forwards the credentials of the caller, so security handlers decide', async () => {
       const { mcp, seen } = await setup();
@@ -1422,6 +1699,22 @@ describe('createMcpServer', () => {
         expect(invalid.body.error.code).toBe(-32700);
         const large = await post(server.url, JSON.stringify({ padding: 'x'.repeat(5 * 1024 * 1024) }));
         expect(large.status).toBe(413);
+      } finally {
+        await server.close();
+      }
+    });
+
+    test('node: answers when the body was already read by something else', async () => {
+      const { mcp } = await setup();
+      const server = await listen((req, res) => {
+        // drains the stream without leaving a body on the request
+        req.resume();
+        req.on('end', () => mcp.node(req, res));
+      });
+      try {
+        const res = await post(server.url, call);
+        expect(res.status).toBe(400);
+        expect(res.body.error.code).toBe(-32700);
       } finally {
         await server.close();
       }

@@ -27,11 +27,13 @@ import {
   ReceivedResponse,
   RequestTarget,
   TransformResponse,
+  baseMediaType,
   buildRequest,
   createTransport,
   distance,
   fillPathTemplate,
   initialize,
+  isJsonMediaType,
   preferredMediaType,
   requestValidationIssue,
   routerRequest,
@@ -224,6 +226,11 @@ const HIDDEN_RESPONSE_HEADERS = new Set([
   'cookie',
 ]);
 
+// path segments URL parsers resolve instead of passing on: ".", ".." and their percent-encoded forms
+const DOT_SEGMENT = /^(\.|%2e){1,2}$/i;
+
+const FORM_MEDIA_TYPES = new Set(['application/x-www-form-urlencoded', 'multipart/form-data']);
+
 const METHOD_DEFAULTS: { [method: string]: { access: McpAccess; idempotent: boolean; destructive: boolean } } = {
   get: { access: 'read', idempotent: true, destructive: false },
   head: { access: 'read', idempotent: true, destructive: false },
@@ -266,6 +273,7 @@ export function createMcpServer(api: OpenAPIBackend<any>, options: McpServerOpti
       docs: 'https://openapistack.co/docs/openapi-backend/mcp',
     }).send,
     oauth: options.oauth ? oauthState(options.oauth) : undefined,
+    bodyValidators: new WeakMap(),
   };
 
   const handleRequest = async (request: McpRequest): Promise<McpResponse> => {
@@ -306,6 +314,17 @@ interface ServerState {
   send: (request: OutgoingRequest) => Promise<ReceivedResponse>;
   oauth?: OAuthState;
   catalog?: Catalog;
+  /** validators for JSON bodies the validator of the API doesn't check, by operation */
+  bodyValidators: WeakMap<object, BodyValidator[]>;
+}
+
+type BodyValidator = ((data: unknown) => unknown) & { errors?: any[] | null };
+
+/**
+ * The id to answer with: only strings and numbers are echoed
+ */
+function rpcId(id: unknown): string | number | null {
+  return typeof id === 'string' || typeof id === 'number' ? id : null;
 }
 
 function oauthState(oauth: McpOAuthOptions): OAuthState {
@@ -416,7 +435,7 @@ async function handleHttp(state: ServerState, request: McpRequest): Promise<McpR
       // a response from the client. This server never sends requests, so there is nothing to match it to
       return { status: 202, headers: {} };
     }
-    return rpcError(400, message.id, ERROR_INVALID_REQUEST, 'Invalid request: no method');
+    return rpcError(400, rpcId(message.id), ERROR_INVALID_REQUEST, 'Invalid request: no method');
   }
   const isNotification = !('id' in message) || message.id === null;
   const id = isNotification ? null : message.id;
@@ -524,7 +543,7 @@ function protocolEra(
   const unsupported = (requested: unknown) => ({
     response: rpcError(400, id, ERROR_UNSUPPORTED_PROTOCOL_VERSION, 'Unsupported protocol version', {
       supported: supportedVersions(state),
-      requested: requested === undefined || requested === null ? '' : String(requested),
+      requested: typeof requested === 'string' ? requested.slice(0, 64) : '',
     }),
   });
   const mismatch = (message: string) => ({
@@ -604,6 +623,11 @@ function protocolEra(
  */
 function readBody(req: http.IncomingMessage): Promise<Buffer | undefined> {
   return new Promise((resolve, reject) => {
+    if (req.readableEnded || req.destroyed) {
+      // something else read the body and didn't leave it on the request
+      resolve(Buffer.alloc(0));
+      return;
+    }
     const chunks: Buffer[] = [];
     let size = 0;
     const onData = (chunk: Buffer | string) => {
@@ -620,6 +644,7 @@ function readBody(req: http.IncomingMessage): Promise<Buffer | undefined> {
     };
     req.on('data', onData);
     req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('close', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
   });
 }
@@ -650,8 +675,26 @@ async function handleNode(
   } catch {
     response = rpcError(500, null, ERROR_INTERNAL, 'Internal error');
   }
+  const body = serialize(response);
   res.writeHead(response.status, response.headers);
-  res.end(response.body === undefined ? undefined : JSON.stringify(response.body));
+  res.end(body);
+}
+
+/**
+ * The response body as JSON. A body that can't be serialised, like one nested too deep, becomes an internal error
+ */
+function serialize(response: McpResponse): string | undefined {
+  if (response.body === undefined) {
+    return undefined;
+  }
+  try {
+    return JSON.stringify(response.body);
+  } catch {
+    const failed = rpcError(500, null, ERROR_INTERNAL, 'Internal error');
+    response.status = failed.status;
+    response.headers = failed.headers;
+    return JSON.stringify(failed.body);
+  }
 }
 
 async function handleFetch(handleRequest: McpServer['handleRequest'], request: Request): Promise<Response> {
@@ -678,7 +721,8 @@ async function handleFetch(handleRequest: McpServer['handleRequest'], request: R
     // the body could not be read
     response = rpcError(400, null, ERROR_PARSE, 'Parse error');
   }
-  return new Response(response.body === undefined ? null : JSON.stringify(response.body), {
+  const body = serialize(response);
+  return new Response(body === undefined ? null : body, {
     status: response.status,
     headers: response.headers,
   });
@@ -700,10 +744,11 @@ async function handleLambda(handleRequest: McpServer['handleRequest'], event: an
     body,
     path: event?.rawPath || event?.path,
   });
+  const serialized = serialize(response);
   return {
     statusCode: response.status,
     headers: response.headers,
-    body: response.body === undefined ? '' : JSON.stringify(response.body),
+    body: serialized === undefined ? '' : serialized,
   };
 }
 
@@ -965,8 +1010,9 @@ function searchOperations(catalog: Catalog, args: JsonObject): ToolResult {
  * description of an operation stays small and recursive schemas stay finite
  */
 class SchemaBundler {
-  public defs: JsonObject = {};
+  public defs: JsonObject = Object.create(null);
   private names = new Map<object, string>();
+  private taken = new Set<string>();
   private stack = new Set<object>();
   private synthetic = 0;
   private openapi30: boolean;
@@ -974,6 +1020,7 @@ class SchemaBundler {
   constructor(definition: JsonObject) {
     this.openapi30 = String(definition.openapi || '').startsWith('3.0');
     for (const [name, schema] of Object.entries(definition.components?.schemas || {})) {
+      this.taken.add(name);
       if (schema && typeof schema === 'object' && !this.names.has(schema)) {
         this.names.set(schema, name);
       }
@@ -989,8 +1036,13 @@ class SchemaBundler {
     }
     if (!this.names.has(node) && this.stack.has(node)) {
       // a recursive schema that isn't a named component
-      this.synthetic += 1;
-      this.names.set(node, `Schema${this.synthetic}`);
+      let name: string;
+      do {
+        this.synthetic += 1;
+        name = `Schema${this.synthetic}`;
+      } while (this.taken.has(name));
+      this.taken.add(name);
+      this.names.set(node, name);
     }
     const name = this.names.get(node);
     if (name !== undefined) {
@@ -1226,6 +1278,26 @@ async function callOperation(
     headers[name.toLowerCase()] = value;
   }
 
+  // what the validator and the app read must be the same thing: no keys their parsers treat differently
+  const queryParameters = new Set(
+    ((operation.parameters || []) as ParameterObject[])
+      .filter((parameter) => parameter?.in === 'query')
+      .map((parameter) => parameter.name),
+  );
+  for (const [name, value] of Object.entries((args.query || {}) as JsonObject)) {
+    if (isPrototypeKey(name) || (!queryParameters.has(name) && hasBrackets(name)) || hasUnsafeKey(value)) {
+      return toolError(
+        `Query parameter "${name}" can't be sent. ` +
+          'Names with brackets or names of built-in object properties are not accepted.',
+      );
+    }
+  }
+  const mediaType = preferredMediaType(operation);
+  const body = prepareBody(operationId, mediaType, args.body);
+  if (body.error) {
+    return toolError(body.error);
+  }
+
   let outgoing: OutgoingRequest;
   try {
     outgoing = await buildRequest(state.target, {
@@ -1233,11 +1305,20 @@ async function callOperation(
       path: fillPathTemplate(operation, (args.params || {}) as JsonObject),
       query: serializeQuery(args.query, operation.parameters as ParameterObject[]),
       headers,
-      body: args.body,
+      body: body.value,
       operation,
     });
   } catch (error) {
-    return toolError(`${(error as Error).message}.`.replace(/\.\.$/, '.'));
+    // errors of the request builder explain the arguments. Anything else is not for the model
+    return toolError(
+      error instanceof Error && error.constructor === Error
+        ? `${error.message}.`.replace(/\.\.$/, '.')
+        : `The arguments for ${operationId} can't be turned into a request.`,
+    );
+  }
+  // "." and ".." segments would be resolved on the way, into a different path than the one checked below
+  if (outgoing.path.split('/').some((segment) => DOT_SEGMENT.test(segment))) {
+    return toolError(`${operationId} can't be reached with these arguments. Check the path parameters.`);
   }
   if (!outgoing.headers['accept']) {
     outgoing.headers['accept'] = 'application/json, */*;q=0.5';
@@ -1265,11 +1346,9 @@ async function callOperation(
       { method: outgoing.method, path: routed.path, headers: outgoing.headers, body: outgoing.parsedBody },
       operation,
     );
-    if (validation.errors?.length) {
-      const issues = _.uniqBy(
-        validation.errors.map(requestValidationIssue),
-        (issue) => `${issue.location} ${issue.message}`,
-      );
+    const errors = [...(validation.errors || []), ...jsonBodyErrors(state, operation, mediaType, args.body)];
+    if (errors.length) {
+      const issues = _.uniqBy(errors.map(requestValidationIssue), (issue) => `${issue.location} ${issue.message}`);
       return toolError(
         `The arguments for ${operationId} are not valid:\n` +
           issues.map((issue) => `- ${issue.location}: ${issue.message}`).join('\n') +
@@ -1288,6 +1367,96 @@ async function callOperation(
     throw new Unauthorized();
   }
   return responseResult(state, catalog, operation, received);
+}
+
+const isPrototypeKey = (key: string) => key in Object.prototype;
+const hasBrackets = (key: string) => key.includes('[') || key.includes(']');
+
+/**
+ * Whether a query value has object keys that query string parsers drop or restructure
+ */
+function hasUnsafeKey(value: unknown): boolean {
+  if (Array.isArray(value)) {
+    return value.some(hasUnsafeKey);
+  }
+  if (_.isPlainObject(value)) {
+    return Object.entries(value as object).some(
+      ([key, item]) => isPrototypeKey(key) || hasBrackets(key) || hasUnsafeKey(item),
+    );
+  }
+  return false;
+}
+
+/**
+ * The body to send. What gets validated and what gets sent must be the same value, so a body is only accepted in
+ * a shape that has one encoding for its media type.
+ */
+function prepareBody(
+  operationId: string,
+  mediaType: string | undefined,
+  body: unknown,
+): { value?: unknown; error?: string } {
+  if (body === undefined) {
+    return {};
+  }
+  const type = baseMediaType(mediaType) || 'application/json';
+  if (isJsonMediaType(type)) {
+    // always encoded here: a string is a JSON string, never JSON source
+    return { value: typeof body === 'string' ? JSON.stringify(body) : body };
+  }
+  if (FORM_MEDIA_TYPES.has(type)) {
+    if (!_.isPlainObject(body)) {
+      return { error: `"body" must be an object of form fields for ${operationId} (${type}).` };
+    }
+    const isScalar = (item: unknown) => ['string', 'number', 'boolean'].includes(typeof item);
+    for (const [name, value] of Object.entries(body as object)) {
+      if (isPrototypeKey(name) || hasBrackets(name) || !(Array.isArray(value) ? value : [value]).every(isScalar)) {
+        return {
+          error:
+            `Form field "${name}" can't be sent. Field names can't have brackets or be names of built-in object ` +
+            'properties, and values must be strings, numbers, booleans or arrays of them.',
+        };
+      }
+    }
+    return { value: body };
+  }
+  // anything else is sent as text, as it is
+  if (typeof body !== 'string') {
+    return { error: `"body" must be a string for ${operationId} (${type}).` };
+  }
+  return { value: body };
+}
+
+/**
+ * Validates a JSON body of a media type other than application/json, such as application/merge-patch+json.
+ * The validator of the API only knows application/json and form bodies.
+ */
+function jsonBodyErrors(state: ServerState, operation: Operation, mediaType: string | undefined, body: unknown): any[] {
+  const type = baseMediaType(mediaType);
+  const validator = state.api.validator;
+  if (!type || type === 'application/json' || !isJsonMediaType(type) || !validator) {
+    return [];
+  }
+  let validators = state.bodyValidators.get(operation);
+  if (!validators) {
+    const requestBody = operation.requestBody as RequestBodyObject;
+    const schema = requestBody?.content?.[mediaType as string]?.schema;
+    validators = schema
+      ? (validator.buildRequestValidatorsForOperation({
+          operationId: operation.operationId,
+          path: operation.path,
+          method: operation.method,
+          requestBody: { required: requestBody.required, content: { 'application/json': { schema } } },
+        } as any) as BodyValidator[]) || []
+      : [];
+    state.bodyValidators.set(operation, validators);
+  }
+  const errors: any[] = [];
+  for (const validate of validators) {
+    validate({ path: {}, query: {}, header: {}, cookie: {}, ...(body === undefined ? {} : { requestBody: body }) });
+    errors.push(...(validate.errors || []));
+  }
+  return errors;
 }
 
 function responseResult(
