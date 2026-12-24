@@ -447,7 +447,8 @@ See [Testing](https://openapistack.co/docs/openapi-backend/testing) in the docum
 ## MCP
 
 `createMcpServer()` from `openapi-backend/mcp` makes your API usable by AI agents over the
-[Model Context Protocol](https://modelcontextprotocol.io). It takes the same `app` you pass to `createTestClient()`.
+[Model Context Protocol](https://modelcontextprotocol.io). It takes the same `app` you pass to `createTestClient()`,
+except a URL: tool calls stay in your process.
 
 ```typescript
 import { createMcpServer } from 'openapi-backend/mcp';

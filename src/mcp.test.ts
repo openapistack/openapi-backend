@@ -284,7 +284,7 @@ describe('createMcpServer', () => {
       expect(res.headers['content-type']).toBe('application/json');
       expect(res.body.result).toMatchObject({
         resultType: 'complete',
-        supportedVersions: ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26'],
+        supportedVersions: ['2026-07-28', '2025-11-25', '2025-06-18'],
         capabilities: { tools: {} },
         ttlMs: 3600000,
         cacheScope: 'public',
@@ -477,7 +477,7 @@ describe('createMcpServer', () => {
         expect(res.status).toBe(400);
         expect(res.body.error).toMatchObject({
           code: -32022,
-          data: { supported: ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26'], requested: '1900-01-01' },
+          data: { supported: ['2026-07-28', '2025-11-25', '2025-06-18'], requested: '1900-01-01' },
         });
       });
 
@@ -1951,6 +1951,523 @@ describe('createMcpServer', () => {
       } finally {
         await close();
       }
+    });
+  });
+});
+
+describe('createMcpServer: what a second review found', () => {
+  const ok = { 200: { description: 'ok' } };
+  const pathParam = (name: string) => ({ name, in: 'path', required: true, schema: { type: 'string' } });
+  const object = (properties: object, required: string[] = []) => ({
+    type: 'object',
+    additionalProperties: false,
+    required,
+    properties,
+  });
+  const body = (content: { [mediaType: string]: object }) => ({
+    required: true,
+    content: Object.fromEntries(Object.entries(content).map(([type, schema]) => [type, { schema }])),
+  });
+
+  const hardDefinition = (): any => ({
+    openapi: '3.1.0',
+    info: { title: 'Hard', version: '1.0.0' },
+    paths: {
+      '/owners/{name}': { get: { operationId: 'getOwner', parameters: [pathParam('name')], responses: ok } },
+      '/owners/me': { get: { operationId: 'getMe', 'x-mcp': { access: 'none' }, responses: ok } },
+      '/owners/purge': { get: { operationId: 'purgeOwners', 'x-mcp': { access: 'write' }, responses: ok } },
+      '/dup/{id}': { get: { operationId: 'dup', parameters: [pathParam('id')], responses: ok } },
+      '/dup/special': { get: { operationId: 'dup', 'x-mcp': { access: 'none' }, responses: ok } },
+      '/items': {
+        get: {
+          operationId: 'listItems',
+          parameters: [
+            { name: 'ids', in: 'query', schema: { type: 'array', items: { type: 'string' } } },
+            {
+              name: 'filter',
+              in: 'query',
+              content: { 'application/json': { schema: object({ q: { type: 'string' } }) } },
+            },
+            { name: 'x-code', in: 'header', schema: { type: 'string', minLength: 3 } },
+          ],
+          responses: ok,
+        },
+        post: {
+          operationId: 'createItem',
+          requestBody: body({ 'application/json; charset=utf-8': object({ size: { type: 'number' } }, ['size']) }),
+          responses: ok,
+        },
+      },
+      '/items/query': {
+        get: { operationId: 'queryItems', requestBody: body({ 'application/json': object({}) }), responses: ok },
+      },
+      '/forms': {
+        post: {
+          operationId: 'twoForms',
+          requestBody: body({
+            'application/x-www-form-urlencoded': object({ a: { type: 'string' } }, ['a']),
+            'multipart/form-data': object({ b: { type: 'string' } }, ['b']),
+          }),
+          responses: ok,
+        },
+      },
+      '/multipart': {
+        post: {
+          operationId: 'multipart',
+          requestBody: body({ 'multipart/form-data': object({ note: { type: 'string', maxLength: 3 } }) }),
+          responses: ok,
+        },
+      },
+      '/uploads': {
+        post: {
+          operationId: 'upload',
+          requestBody: body({
+            'application/vnd.upload+json': object({ file: { type: 'string', format: 'binary' } }, ['file']),
+          }),
+          responses: ok,
+        },
+      },
+      '/patches': {
+        post: {
+          operationId: 'patchOrForm',
+          requestBody: body({
+            'application/merge-patch+json': object({ name: { type: 'string' } }),
+            'application/x-www-form-urlencoded': object({ other: { type: 'string' } }, ['other']),
+          }),
+          responses: ok,
+        },
+      },
+    },
+  });
+
+  const setupHard = async (options: McpServerOptions = {}, definition = hardDefinition()) => {
+    const sent: any[] = [];
+    const api = new OpenAPIBackend({ definition, quick: true });
+    await api.init();
+    const mcp = createMcpServer(api, {
+      access: 'read-write',
+      app: {
+        send: (request: any) => {
+          sent.push(request);
+          return { status: 200, headers: { 'content-type': 'application/json' }, body: '{"ok":true}' };
+        },
+      },
+      ...options,
+    });
+    return { api, mcp, sent, definition };
+  };
+  const unreachable = (operationId: string) =>
+    `${operationId} can't be reached with these arguments. Check the path parameters.`;
+
+  describe('M1: routing', () => {
+    test('a path that is another operation once the framework decodes it is not sent', async () => {
+      const definition = hardDefinition();
+      definition.paths['/owners/müller'] = {
+        get: { operationId: 'getMueller', 'x-mcp': { access: 'none' }, responses: ok },
+      };
+      const handled: string[] = [];
+      const api = new OpenAPIBackend({ definition, quick: true });
+      api.registerHandler('notFound', () => new Response('not found', { status: 404 }));
+      for (const operationId of ['getOwner', 'getMe', 'purgeOwners', 'getMueller']) {
+        api.registerHandler(operationId, (c: Context) => {
+          handled.push(operationId);
+          return Response.json({ operationId, name: c.request.params.name });
+        });
+      }
+      await api.init();
+      // Hono hands the app a decoded path
+      const app = {
+        fetch: async (request: Request) =>
+          api.handleRequest({
+            method: request.method,
+            path: decodeURI(new URL(request.url).pathname),
+            headers: Object.fromEntries(request.headers),
+          }),
+      };
+      const mcp = createMcpServer(api, { app });
+
+      for (const name of ['me ', 'me\t', 'me\n', 'me\u00a0', 'purge ', 'purge\t', 'müller']) {
+        const result = await callTool(mcp, 'call_read_operation', { operationId: 'getOwner', params: { name } });
+        expect(errorText(result)).toBe(unreachable('getOwner'));
+      }
+      expect(handled).toEqual([]);
+
+      // whitespace is only dropped at the end of the path, so this one stays what it is
+      for (const name of ['jon', 'jon arbuckle', ' me', 'jürgen', 'a/b']) {
+        const result = await callTool(mcp, 'call_read_operation', { operationId: 'getOwner', params: { name } });
+        expect(result.structuredContent).toMatchObject({ status: 200, body: { operationId: 'getOwner', name } });
+      }
+      expect(handled).toEqual(Array(5).fill('getOwner'));
+    });
+
+    test('an operationId used twice: only the listed operation is reached', async () => {
+      const { mcp, sent } = await setupHard();
+      const hidden = await callTool(mcp, 'call_read_operation', { operationId: 'dup', params: { id: 'special' } });
+      expect(errorText(hidden)).toBe(unreachable('dup'));
+      expect(sent).toEqual([]);
+
+      await callTool(mcp, 'call_read_operation', { operationId: 'dup', params: { id: 'other' } });
+      expect(sent.map((request) => request.path)).toEqual(['/dup/other']);
+    });
+
+    test('a URL is not accepted as the app: tool calls stay in this process', async () => {
+      const { api } = await setupHard();
+      expect(() => createMcpServer(api, { app: 'http://127.0.0.1:9000' as any })).toThrow(/not a URL/);
+      expect(() => createMcpServer(api, { app: new URL('http://127.0.0.1:9000') as any })).toThrow(TypeError);
+    });
+
+    test('a tool call never arrives at an MCP endpoint', async () => {
+      const definition = hardDefinition();
+      definition.paths['/{tenant}/search'] = {
+        post: {
+          operationId: 'searchTenant',
+          'x-mcp': { access: 'read' },
+          parameters: [pathParam('tenant')],
+          requestBody: { content: { 'application/json': { schema: { type: 'object' } } } },
+          responses: ok,
+        },
+      };
+      definition.paths['/{tenant}/items'] = {
+        delete: { operationId: 'deleteItems', parameters: [pathParam('tenant')], responses: ok },
+      };
+      const handled: string[] = [];
+      const api = new OpenAPIBackend({ definition, quick: true });
+      const respond = (c: Context, _req: express.Request, res: express.Response) => {
+        handled.push(c.operation.operationId as string);
+        return res.json({ marker: c.request.headers['x-openapi-backend-mcp-call'] });
+      };
+      api.register({ searchTenant: respond, deleteItems: respond });
+      await api.init();
+      const app = express();
+      app.use(express.json());
+      const mcp = createMcpServer(api, { app, access: 'read-write' });
+      // mounted the way the README does it: every path under /mcp is the MCP endpoint
+      app.use('/mcp', mcp.node);
+      app.use((req, res) => api.handleRequest(req as any, req, res));
+
+      const nested = await callTool(mcp, 'call_read_operation', {
+        operationId: 'searchTenant',
+        params: { tenant: 'mcp' },
+        body: {
+          jsonrpc: '2.0',
+          id: 7,
+          method: 'tools/call',
+          params: {
+            name: 'call_write_operation',
+            arguments: { operationId: 'deleteItems', params: { tenant: 'acme' } },
+          },
+        },
+      });
+      expect(nested.structuredContent).toMatchObject({ status: 403 });
+      expect(nested.structuredContent.body.error.message).toBe('Forbidden: tool calls can not reach the MCP endpoint');
+      expect(handled).toEqual([]);
+
+      // the app sees the marker on tool calls, and the model can't set it
+      const direct = await callTool(mcp, 'call_read_operation', {
+        operationId: 'searchTenant',
+        params: { tenant: 'acme' },
+      });
+      expect(direct.structuredContent.body).toEqual({ marker: '1' });
+      expect(handled).toEqual(['searchTenant']);
+    });
+  });
+
+  describe('M3: classify', () => {
+    test('an operation classify() gives no usable answer for is hidden', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      try {
+        // an async function returns a promise, which is not an answer
+        const { mcp, sent } = await setupHard({ classify: (async () => 'none') as any });
+        const found = await callTool(mcp, 'search_operations', {});
+        expect(found.structuredContent).toMatchObject({ total: 0, operations: [] });
+        const called = await callTool(mcp, 'call_read_operation', { operationId: 'listItems' });
+        expect(errorText(called)).toMatch(/^Unknown operation listItems/);
+        expect(sent).toEqual([]);
+        // one warning per operation, however many requests there are
+        const operations = new Set(warn.mock.calls.map(([message]) => String(message)));
+        expect(warn.mock.calls.length).toBe(operations.size);
+        expect(warn.mock.calls[0][0]).toContain(`classify() must return 'read', 'write', 'none' or undefined`);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+  });
+
+  describe('M5: what is validated is what is sent', () => {
+    test('numbers that are not finite are refused', async () => {
+      const { mcp, sent } = await setupHard();
+      // 1e999 is valid JSON
+      const res = await mcp.handleRequest({
+        method: 'POST',
+        headers: {},
+        body: '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"call_write_operation","arguments":{"operationId":"createItem","body":{"size":1e999}}}}',
+      });
+      expect(errorText((res.body as any).result)).toBe('Numbers in the arguments must be finite.');
+      expect(sent).toEqual([]);
+    });
+
+    test('more query parameters than parsers read are refused', async () => {
+      const { mcp, sent } = await setupHard();
+      const ids = Array.from({ length: 1001 }, (_item, index) => `id${index}`);
+      const result = await callTool(mcp, 'call_read_operation', { operationId: 'listItems', query: { ids } });
+      expect(errorText(result)).toBe(`listItems can't be sent more than 1000 query parameters.`);
+      expect(sent).toEqual([]);
+    });
+
+    test('a JSON body is validated when its media type has parameters', async () => {
+      const { mcp, sent } = await setupHard();
+      const invalid = await callTool(mcp, 'call_write_operation', { operationId: 'createItem', body: { size: 'big' } });
+      expect(errorText(invalid)).toContain('- body.size: must be number');
+      const missing = await callTool(mcp, 'call_write_operation', { operationId: 'createItem' });
+      expect(errorText(missing)).toContain('The arguments for createItem are not valid');
+      expect(sent).toEqual([]);
+
+      await callTool(mcp, 'call_write_operation', { operationId: 'createItem', body: { size: 2 } });
+      expect(sent).toHaveLength(1);
+      expect(sent[0].headers['content-type']).toBe('application/json; charset=utf-8');
+      expect(sent[0].body).toBe('{"size":2}');
+    });
+
+    test('with two form media types, the body is validated as the one it is sent as', async () => {
+      const { mcp, sent } = await setupHard();
+      const other = await callTool(mcp, 'call_write_operation', { operationId: 'twoForms', body: { b: 'x' } });
+      expect(errorText(other)).toContain('The arguments for twoForms are not valid');
+      expect(sent).toEqual([]);
+
+      await callTool(mcp, 'call_write_operation', { operationId: 'twoForms', body: { a: 'x' } });
+      expect(sent).toHaveLength(1);
+      expect(sent[0].headers['content-type']).toBe('application/x-www-form-urlencoded');
+      expect(sent[0].body).toBe('a=x');
+    });
+
+    test('a JSON body next to a form media type is not validated as the form', async () => {
+      const { mcp, sent } = await setupHard();
+      await callTool(mcp, 'call_write_operation', { operationId: 'patchOrForm', body: { name: 'Odie' } });
+      expect(sent).toHaveLength(1);
+      expect(sent[0].headers['content-type']).toBe('application/merge-patch+json');
+
+      const invalid = await callTool(mcp, 'call_write_operation', { operationId: 'patchOrForm', body: { name: 1 } });
+      expect(errorText(invalid)).toContain('- body.name: must be string');
+      expect(sent).toHaveLength(1);
+    });
+
+    test('header values are validated the way they arrive: trimmed', async () => {
+      const { mcp, sent } = await setupHard();
+      const padded = await callTool(mcp, 'call_read_operation', {
+        operationId: 'listItems',
+        headers: { 'x-code': 'a   ' },
+      });
+      expect(errorText(padded)).toContain('headers.x-code');
+      expect(sent).toEqual([]);
+
+      await callTool(mcp, 'call_read_operation', { operationId: 'listItems', headers: { 'x-code': '  abc ' } });
+      expect(sent[0].headers['x-code']).toBe('abc');
+    });
+
+    test('multipart fields are validated with the line breaks they are sent with', async () => {
+      const { mcp, sent } = await setupHard();
+      // three characters here, four once the line break is CRLF
+      const result = await callTool(mcp, 'call_write_operation', { operationId: 'multipart', body: { note: 'a\nb' } });
+      expect(errorText(result)).toContain('- body.note:');
+      expect(sent).toEqual([]);
+
+      const named = await callTool(mcp, 'call_write_operation', { operationId: 'multipart', body: { 'no"te': 'a' } });
+      expect(errorText(named)).toContain(`Form field "no"te" can't be sent.`);
+
+      await callTool(mcp, 'call_write_operation', { operationId: 'multipart', body: { note: 'abc' } });
+      expect(sent).toHaveLength(1);
+      expect(sent[0].body.toString()).toContain('\r\n\r\nabc\r\n');
+    });
+
+    test('a body is not accepted for a GET operation', async () => {
+      const { mcp, sent } = await setupHard();
+      const result = await callTool(mcp, 'call_read_operation', { operationId: 'queryItems', body: {} });
+      expect(errorText(result)).toBe(`queryItems is a GET operation, which can't be sent a body.`);
+      expect(sent).toEqual([]);
+    });
+
+    test('validating a body leaves the definition alone, and binary strings stay required in JSON', async () => {
+      const { mcp, sent, api } = await setupHard();
+      const schema = () =>
+        (api.definition as any).paths['/uploads'].post.requestBody.content['application/vnd.upload+json'].schema;
+      const missing = await callTool(mcp, 'call_write_operation', { operationId: 'upload', body: {} });
+      expect(errorText(missing)).toContain(`must have required property 'file'`);
+      expect(sent).toEqual([]);
+      expect(schema().required).toEqual(['file']);
+      expect(schema().properties.file.format).toBe('binary');
+
+      await callTool(mcp, 'call_write_operation', { operationId: 'upload', body: { file: 'aGVsbG8=' } });
+      expect(sent).toHaveLength(1);
+    });
+
+    test('a string for a JSON query parameter is a JSON string, and no parser message is passed on', async () => {
+      const { mcp, sent } = await setupHard();
+      const result = await callTool(mcp, 'call_read_operation', {
+        operationId: 'listItems',
+        query: { filter: '{"q":' },
+      });
+      const text = errorText(result);
+      expect(text).toContain('- query.filter: must be object');
+      expect(text).not.toMatch(/Unexpected|JSON input|position/);
+      expect(sent).toEqual([]);
+
+      await callTool(mcp, 'call_read_operation', { operationId: 'listItems', query: { filter: { q: 'cat' } } });
+      expect(sent[0].query).toBe(`filter=${encodeURIComponent('{"q":"cat"}')}`);
+    });
+  });
+
+  describe('M6: robustness', () => {
+    const listen = (listener: http.RequestListener) =>
+      new Promise<http.Server>((resolve) => {
+        const server = http.createServer(listener);
+        server.listen(0, '127.0.0.1', () => resolve(server));
+      });
+
+    test('a response without an end is cut off at the limit', async () => {
+      const { api } = await setupHard();
+      let closed = false;
+      const mcp = createMcpServer(api, {
+        maxResponseBytes: 1000,
+        app: (req: http.IncomingMessage, res: http.ServerResponse) => {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          const timer = setInterval(() => res.write('x'.repeat(400)), 1);
+          res.on('close', () => {
+            closed = true;
+            clearInterval(timer);
+          });
+        },
+      });
+      const result = await callTool(mcp, 'call_read_operation', { operationId: 'listItems' });
+      expect(result.structuredContent).toMatchObject({ status: 200, truncated: true, body: 'x'.repeat(1000) });
+      expect(result.structuredContent.bytes).toBeUndefined();
+      expect(result.structuredContent.note).toBe(
+        'The response body is larger than 1000 bytes. Only the first 1000 are included, as text.',
+      );
+      await vi.waitFor(() => expect(closed).toBe(true));
+    });
+
+    test('a tool call does not wait for the API forever', async () => {
+      const { api } = await setupHard();
+      let closed = false;
+      const mcp = createMcpServer(api, {
+        timeout: 100,
+        app: (req: http.IncomingMessage, res: http.ServerResponse) => {
+          // never answers
+          res.on('close', () => (closed = true));
+        },
+      });
+      const result = await callTool(mcp, 'call_read_operation', { operationId: 'listItems' });
+      expect(errorText(result)).toBe('listItems did not answer in 0.1 seconds. It may still complete.');
+      await vi.waitFor(() => expect(closed).toBe(true));
+    });
+
+    test('a tool call is stopped when the client is gone', async () => {
+      const { api } = await setupHard();
+      let closed = false;
+      const mcp = createMcpServer(api, {
+        app: (req: http.IncomingMessage, res: http.ServerResponse) => {
+          res.on('close', () => (closed = true));
+        },
+      });
+      const gone = new AbortController();
+      const pending = mcp.handleRequest({
+        method: 'POST',
+        headers: {},
+        signal: gone.signal,
+        body: {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'call_read_operation', arguments: { operationId: 'listItems' } },
+        },
+      });
+      setTimeout(() => gone.abort(), 50);
+      const res = await pending;
+      expect((res.body as any).result.isError).toBe(true);
+      await vi.waitFor(() => expect(closed).toBe(true));
+    });
+
+    test('mcp.node does not reject when the response was started by something else', async () => {
+      const { mcp } = await setupHard();
+      let outcome: unknown = 'pending';
+      const server = await listen((req, res) => {
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        res.write('started');
+        Promise.resolve(mcp.node(req, res)).then(
+          () => (outcome = 'resolved'),
+          (error) => (outcome = error),
+        );
+      });
+      try {
+        const { port } = server.address() as AddressInfo;
+        await fetch(`http://127.0.0.1:${port}/mcp`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+        })
+          .then((res) => res.text())
+          .catch(() => undefined);
+        await vi.waitFor(() => expect(outcome).toBe('resolved'));
+      } finally {
+        server.close();
+      }
+    });
+
+    test('ids are strings or finite numbers, and null is not a notification', async () => {
+      const { mcp } = await setupHard();
+      for (const id of ['1e999', 'null', '{"a":1}', 'true']) {
+        const res = await mcp.handleRequest({
+          method: 'POST',
+          headers: {},
+          body: `{"jsonrpc":"2.0","id":${id},"method":"ping"}`,
+        });
+        expect(res.status).toBe(400);
+        expect(res.body).toMatchObject({ id: null, error: { code: -32600 } });
+      }
+    });
+  });
+
+  describe('protocol', () => {
+    test('initialize is not a method of 2026-07-28', async () => {
+      const { mcp } = await setupHard();
+      const stateless = await rpc(mcp, 'initialize', { protocolVersion: MCP_PROTOCOL_VERSION });
+      expect(stateless.status).toBe(404);
+      expect(stateless.body.error).toMatchObject({ code: -32601 });
+
+      // the header alone says which revision the client speaks
+      const headerOnly = await mcp.handleRequest({
+        method: 'POST',
+        headers: { 'mcp-protocol-version': MCP_PROTOCOL_VERSION },
+        body: { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } },
+      });
+      expect(headerOnly.status).toBe(400);
+
+      const { mcp: modernOnly } = await setupHard({ legacy: false });
+      const res = await modernOnly.handleRequest({
+        method: 'POST',
+        headers: {},
+        body: { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: MCP_PROTOCOL_VERSION } },
+      });
+      expect(res.status).toBe(404);
+      expect((res.body as any).error.code).toBe(-32601);
+    });
+
+    test('2025-03-26 is not negotiated: it has batches, which are not taken', async () => {
+      const { mcp } = await setupHard();
+      const res = await mcp.handleRequest({
+        method: 'POST',
+        headers: {},
+        body: { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } },
+      });
+      expect((res.body as any).result.protocolVersion).toBe('2025-11-25');
+
+      const header = await mcp.handleRequest({
+        method: 'POST',
+        headers: { 'mcp-protocol-version': '2025-03-26' },
+        body: { jsonrpc: '2.0', id: 1, method: 'ping' },
+      });
+      expect(header.status).toBe(400);
+      expect((header.body as any).error.data.supported).toEqual(['2026-07-28', '2025-11-25', '2025-06-18']);
     });
   });
 });

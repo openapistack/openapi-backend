@@ -109,6 +109,11 @@ export interface McpServerOptions {
   instructions?: string;
   /** the largest response body passed to the model untruncated, in bytes (default: 262144) */
   maxResponseBytes?: number;
+  /**
+   * how long a tool call waits for the API to answer, in milliseconds (default: 30000). After that the call is
+   * reported as failed. The operation itself may still complete
+   */
+  timeout?: number;
   /** answer the `initialize` handshake of clients older than MCP 2026-07-28 (default: true) */
   legacy?: boolean;
 }
@@ -125,6 +130,8 @@ export interface McpRequest {
   body?: unknown;
   /** the request path. Only needed to serve the OAuth protected resource metadata */
   path?: string;
+  /** aborted when the client is gone, so a running tool call can be stopped */
+  signal?: AbortSignal;
 }
 
 /**
@@ -165,7 +172,8 @@ export interface McpServer {
 export const MCP_PROTOCOL_VERSION = '2026-07-28';
 
 // revisions with an initialize handshake, answered when the `legacy` option is on
-const LEGACY_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26'];
+// 2025-03-26 is left out: it allows JSON-RPC batches, which this server doesn't take
+const LEGACY_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18'];
 
 const META_PROTOCOL_VERSION = 'io.modelcontextprotocol/protocolVersion';
 const META_SERVER_INFO = 'io.modelcontextprotocol/serverInfo';
@@ -181,6 +189,7 @@ const ERROR_UNSUPPORTED_PROTOCOL_VERSION = -32022;
 const LIST_TTL_MS = 3600000;
 const MAX_REQUEST_BYTES = 4 * 1024 * 1024;
 const DEFAULT_MAX_RESPONSE_BYTES = 262144;
+const DEFAULT_TIMEOUT_MS = 30000;
 const DEFAULT_SEARCH_LIMIT = 20;
 const MAX_SEARCH_LIMIT = 50;
 // bounds on what a client can make the server compare
@@ -194,6 +203,9 @@ const TOOL_CALL_WRITE = 'call_write_operation';
 const TOOL_CALL = 'call_operation';
 
 // headers a tool call can never set, whatever the API definition declares
+// set on every request a tool call sends, so that a tool call can never reach an MCP endpoint
+const CALL_HEADER = 'x-openapi-backend-mcp-call';
+
 const RESERVED_REQUEST_HEADERS = new Set([
   'authorization',
   'proxy-authorization',
@@ -210,6 +222,7 @@ const RESERVED_REQUEST_HEADERS = new Set([
   'x-forwarded-host',
   'x-forwarded-proto',
   'x-real-ip',
+  CALL_HEADER,
 ]);
 
 // response headers that are useful to a model. Headers documented for the response in the definition are added
@@ -228,6 +241,9 @@ const HIDDEN_RESPONSE_HEADERS = new Set([
 
 // path segments URL parsers resolve instead of passing on: ".", ".." and their percent-encoded forms
 const DOT_SEGMENT = /^(\.|%2e){1,2}$/i;
+
+// query string parsers stop reading after this many parameters
+const MAX_QUERY_PAIRS = 1000;
 
 const FORM_MEDIA_TYPES = new Set(['application/x-www-form-urlencoded', 'multipart/form-data']);
 
@@ -259,6 +275,13 @@ export function createMcpServer(api: OpenAPIBackend<any>, options: McpServerOpti
   if (access !== 'read' && access !== 'read-write') {
     throw new TypeError(`createMcpServer(): \`access\` must be 'read' or 'read-write', got ${JSON.stringify(access)}`);
   }
+  if (typeof options.app === 'string' || options.app instanceof URL) {
+    // an MCP server in front of another server forwards credentials to it, and follows where it redirects
+    throw new TypeError(
+      'createMcpServer(): `app` must be the app that serves your API in this process, not a URL. ' +
+        'See https://openapistack.co/docs/openapi-backend/mcp/frameworks',
+    );
+  }
   const state: ServerState = {
     api,
     options,
@@ -266,11 +289,14 @@ export function createMcpServer(api: OpenAPIBackend<any>, options: McpServerOpti
     split: options.split ?? true,
     legacy: options.legacy ?? true,
     maxResponseBytes: options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES,
+    timeout: options.timeout ?? DEFAULT_TIMEOUT_MS,
+    misclassified: new Set(),
     allowedOrigins: new Set((options.allowedOrigins || []).map((origin) => origin.toLowerCase())),
     target: { api, basePath: options.basePath },
     send: createTransport(api, options.app, options.transformResponse, {
       name: 'createMcpServer()',
-      docs: 'https://openapistack.co/docs/openapi-backend/mcp',
+      docs: 'https://openapistack.co/docs/openapi-backend/mcp/frameworks',
+      maxResponseBytes: options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES,
     }).send,
     oauth: options.oauth ? oauthState(options.oauth) : undefined,
     bodyValidators: new WeakMap(),
@@ -309,12 +335,15 @@ interface ServerState {
   split: boolean;
   legacy: boolean;
   maxResponseBytes: number;
+  timeout: number;
+  /** operations classify() gave no usable answer for. They are hidden, and reported once */
+  misclassified: Set<string>;
   allowedOrigins: Set<string>;
   target: RequestTarget;
   send: (request: OutgoingRequest) => Promise<ReceivedResponse>;
   oauth?: OAuthState;
   catalog?: Catalog;
-  /** validators for JSON bodies the validator of the API doesn't check, by operation */
+  /** validators for bodies the validator of the API doesn't check, by operation */
   bodyValidators: WeakMap<object, BodyValidator[]>;
 }
 
@@ -324,7 +353,7 @@ type BodyValidator = ((data: unknown) => unknown) & { errors?: any[] | null };
  * The id to answer with: only strings and numbers are echoed
  */
 function rpcId(id: unknown): string | number | null {
-  return typeof id === 'string' || typeof id === 'number' ? id : null;
+  return typeof id === 'string' || (typeof id === 'number' && Number.isFinite(id)) ? id : null;
 }
 
 function oauthState(oauth: McpOAuthOptions): OAuthState {
@@ -396,6 +425,10 @@ function unauthorized(state: ServerState, id: unknown): McpResponse {
 }
 
 async function handleHttp(state: ServerState, request: McpRequest): Promise<McpResponse> {
+  if (header(request, CALL_HEADER) !== undefined) {
+    // a tool call that was routed to an MCP endpoint, for example by a path parameter named like its mount path
+    return rpcError(403, null, ERROR_INVALID_REQUEST, 'Forbidden: tool calls can not reach the MCP endpoint');
+  }
   // browsers send Origin. Checking it protects local servers against DNS rebinding
   const origin = header(request, 'origin');
   if (origin !== undefined && !state.allowedOrigins.has('*') && !state.allowedOrigins.has(origin.toLowerCase())) {
@@ -437,9 +470,9 @@ async function handleHttp(state: ServerState, request: McpRequest): Promise<McpR
     }
     return rpcError(400, rpcId(message.id), ERROR_INVALID_REQUEST, 'Invalid request: no method');
   }
-  const isNotification = !('id' in message) || message.id === null;
-  const id = isNotification ? null : message.id;
-  if (!isNotification && typeof id !== 'string' && typeof id !== 'number') {
+  const isNotification = !('id' in message);
+  const id = isNotification ? null : rpcId(message.id);
+  if (!isNotification && id === null) {
     return rpcError(400, null, ERROR_INVALID_REQUEST, 'Invalid request: the id must be a string or a number');
   }
   const params = message.params === undefined ? {} : message.params;
@@ -487,7 +520,10 @@ async function handleHttp(state: ServerState, request: McpRequest): Promise<McpR
         ...cacheable,
       });
     case 'initialize':
-      // only reached by clients older than 2026-07-28
+      if (era.modern) {
+        // 2026-07-28 has no handshake
+        return rpcError(404, id, ERROR_METHOD_NOT_FOUND, `Method not found: ${message.method}`);
+      }
       return result({
         protocolVersion: era.version,
         capabilities: { tools: {} },
@@ -550,20 +586,22 @@ function protocolEra(
     response: rpcError(400, id, ERROR_HEADER_MISMATCH, `Header mismatch: ${message}`),
   });
 
-  if (method === 'initialize') {
+  const headerVersion = header(request, 'mcp-protocol-version');
+  const metaVersion = _.isPlainObject(params._meta) ? params._meta[META_PROTOCOL_VERSION] : undefined;
+
+  if (method === 'initialize' && metaVersion === undefined && headerVersion !== MCP_PROTOCOL_VERSION) {
     // the handshake of revisions before 2026-07-28. Nothing is remembered: there is no session
-    if (!state.legacy) {
-      return unsupported(params.protocolVersion);
-    }
     const requested = params.protocolVersion;
+    if (!state.legacy) {
+      return requested === MCP_PROTOCOL_VERSION
+        ? { response: rpcError(404, id, ERROR_METHOD_NOT_FOUND, `Method not found: ${method}`) }
+        : unsupported(requested);
+    }
     return {
       modern: false,
       version: LEGACY_PROTOCOL_VERSIONS.includes(requested) ? requested : LEGACY_PROTOCOL_VERSIONS[0],
     };
   }
-
-  const headerVersion = header(request, 'mcp-protocol-version');
-  const metaVersion = _.isPlainObject(params._meta) ? params._meta[META_PROTOCOL_VERSION] : undefined;
 
   if (metaVersion !== undefined) {
     // a stateless request: it carries its own version, and the headers have to agree with the body
@@ -610,7 +648,7 @@ function protocolEra(
       : unsupported(headerVersion);
   }
   if (headerVersion === undefined) {
-    // clients older than 2025-06-18 don't send the header
+    // the header came with 2025-06-18, and is not sent with the first request after initialize by every client
     return { modern: false, version: LEGACY_PROTOCOL_VERSIONS[LEGACY_PROTOCOL_VERSIONS.length - 1] };
   }
   return LEGACY_PROTOCOL_VERSIONS.includes(headerVersion)
@@ -671,13 +709,39 @@ async function handleNode(
           headers: req.headers,
           body,
           path: (req as any).originalUrl || req.url,
+          signal: goneSignal(res),
         });
   } catch {
     response = rpcError(500, null, ERROR_INTERNAL, 'Internal error');
   }
-  const body = serialize(response);
-  res.writeHead(response.status, response.headers);
-  res.end(body);
+  try {
+    if (res.headersSent) {
+      // something else answered already. There is nothing left to say
+      res.destroy();
+      return;
+    }
+    const body = serialize(response);
+    res.writeHead(response.status, response.headers);
+    res.end(body);
+  } catch {
+    res.destroy();
+  }
+}
+
+/**
+ * A signal that is aborted when the connection closes before the response was written
+ */
+function goneSignal(res: http.ServerResponse): AbortSignal | undefined {
+  if (typeof res?.once !== 'function' || typeof AbortController === 'undefined') {
+    return undefined;
+  }
+  const controller = new AbortController();
+  res.once('close', () => {
+    if (!res.writableEnded) {
+      controller.abort();
+    }
+  });
+  return controller.signal;
 }
 
 /**
@@ -716,6 +780,7 @@ async function handleFetch(handleRequest: McpServer['handleRequest'], request: R
       headers,
       body: method === 'POST' ? await request.text() : undefined,
       path,
+      signal: request.signal,
     });
   } catch {
     // the body could not be read
@@ -851,8 +916,20 @@ function classifyOperation(state: ServerState, definition: JsonObject, operation
     extensions.map((ext) => ext[key]).find(valid) as McpOperationExtension[K] | undefined;
   const isAccess = (value: unknown) => value === 'read' || value === 'write' || value === 'none';
 
-  const override = state.options.classify?.(operation);
-  const access = (isAccess(override) ? override : undefined) ?? pick('access', isAccess) ?? defaults.access;
+  let override: unknown = state.options.classify?.(operation);
+  if (override !== undefined && !isAccess(override)) {
+    // not an answer, such as the promise of an async function. Hidden, rather than exposed by its HTTP method
+    const name = operation.operationId || `${operation.method} ${operation.path}`;
+    if (!state.misclassified.has(name)) {
+      state.misclassified.add(name);
+      console.warn(
+        `createMcpServer(): classify() must return 'read', 'write', 'none' or undefined. ` +
+          `It returned something else for ${name}, which is hidden from MCP clients.`,
+      );
+    }
+    override = 'none';
+  }
+  const access = (override as McpAccess | undefined) ?? pick('access', isAccess) ?? defaults.access;
   const read = access === 'read';
   return {
     access: access as McpAccess,
@@ -1261,6 +1338,15 @@ async function callOperation(
   if (args.body !== undefined && !operation.requestBody) {
     return toolError(`${operationId} takes no body.`);
   }
+  const method = operation.method.toUpperCase();
+  if (args.body !== undefined && (method === 'GET' || method === 'HEAD')) {
+    // not every server and framework passes such a body on
+    return toolError(`${operationId} is a ${method} operation, which can't be sent a body.`);
+  }
+  if (hasNonFiniteNumber(args)) {
+    // 1e999 is valid JSON, a number to the validator, and null once it is sent
+    return toolError('Numbers in the arguments must be finite.');
+  }
 
   // a call can only set the headers the operation declares, and never one that carries credentials
   const declared = new Map(
@@ -1275,7 +1361,8 @@ async function callOperation(
           (names.length ? `Its header parameters are: ${names.join(', ')}.` : 'It has no header parameters.'),
       );
     }
-    headers[name.toLowerCase()] = value;
+    // HTTP drops the whitespace around a header value, so it is dropped before the value is validated
+    headers[name.toLowerCase()] = trimmed(value);
   }
 
   // what the validator and the app read must be the same thing: no keys their parsers treat differently
@@ -1292,6 +1379,17 @@ async function callOperation(
       );
     }
   }
+  const query = { ...((args.query || {}) as JsonObject) };
+  for (const parameter of (operation.parameters || []) as ParameterObject[]) {
+    if (
+      parameter?.in === 'query' &&
+      parameter.content?.['application/json'] &&
+      typeof query[parameter.name] === 'string'
+    ) {
+      // a string is a JSON string here too, never JSON source
+      query[parameter.name] = JSON.stringify(query[parameter.name]);
+    }
+  }
   const mediaType = preferredMediaType(operation);
   const body = prepareBody(operationId, mediaType, args.body);
   if (body.error) {
@@ -1303,7 +1401,7 @@ async function callOperation(
     outgoing = await buildRequest(state.target, {
       method: operation.method,
       path: fillPathTemplate(operation, (args.params || {}) as JsonObject),
-      query: serializeQuery(args.query, operation.parameters as ParameterObject[]),
+      query: serializeQuery(query, operation.parameters as ParameterObject[]),
       headers,
       body: body.value,
       operation,
@@ -1320,6 +1418,10 @@ async function callOperation(
   if (outgoing.path.split('/').some((segment) => DOT_SEGMENT.test(segment))) {
     return toolError(`${operationId} can't be reached with these arguments. Check the path parameters.`);
   }
+  if (outgoing.query && outgoing.query.split('&').length > MAX_QUERY_PAIRS) {
+    // parsers stop reading there, each in its own way
+    return toolError(`${operationId} can't be sent more than ${MAX_QUERY_PAIRS} query parameters.`);
+  }
   if (!outgoing.headers['accept']) {
     outgoing.headers['accept'] = 'application/json, */*;q=0.5';
   }
@@ -1333,10 +1435,12 @@ async function callOperation(
     }
   }
 
+  // a tool call must never arrive at an MCP endpoint, whatever the app routes there
+  outgoing.headers[CALL_HEADER] = '1';
+
   // the request must reach the operation it was built for, and no other
   const routed = routerRequest(state.target, outgoing);
-  const matched = state.api.matchOperation(routed);
-  if (matched?.operationId !== operationId) {
+  if (!reachesOnly(state, operation, routed)) {
     return toolError(`${operationId} can't be reached with these arguments. Check the path parameters.`);
   }
 
@@ -1346,7 +1450,14 @@ async function callOperation(
       { method: outgoing.method, path: routed.path, headers: outgoing.headers, body: outgoing.parsedBody },
       operation,
     );
-    const errors = [...(validation.errors || []), ...jsonBodyErrors(state, operation, mediaType, args.body)];
+    // the validator of the API reads one media type per operation. A body of another one is checked here
+    const covered = validatorCovers(operation, mediaType);
+    const errors = [
+      ...(validation.errors || []).filter((error) => covered || !isBodyError(error)),
+      ...(covered
+        ? []
+        : bodyErrors(state, operation, mediaType, isJsonMediaType(mediaType) ? args.body : outgoing.parsedBody)),
+    ].map((error) => (error.keyword === 'parse' ? { ...error, message: 'must be valid JSON' } : error));
     if (errors.length) {
       const issues = _.uniqBy(errors.map(requestValidationIssue), (issue) => `${issue.location} ${issue.message}`);
       return toolError(
@@ -1358,15 +1469,96 @@ async function callOperation(
   }
 
   let received: ReceivedResponse;
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  // no timer for a timeout of 0 or Infinity: the call then waits as long as it takes
+  const timer =
+    Number.isFinite(state.timeout) && state.timeout > 0
+      ? setTimeout(stop, Math.min(state.timeout, 2 ** 31 - 1))
+      : undefined;
+  request.signal?.addEventListener('abort', stop);
   try {
-    received = await state.send(outgoing);
+    if (request.signal?.aborted) {
+      stop();
+    }
+    const sent = state.send({ ...outgoing, signal: controller.signal });
+    // the race below may be over before this settles
+    sent.catch(() => undefined);
+    received = await Promise.race([
+      sent,
+      new Promise<never>((resolve, reject) => {
+        const expired = () => reject(new Error('timeout'));
+        if (controller.signal.aborted) {
+          expired();
+        }
+        controller.signal.addEventListener('abort', expired);
+      }),
+    ]);
   } catch {
-    return toolError(`The API failed to handle the request to ${operationId}.`);
+    return toolError(
+      controller.signal.aborted
+        ? `${operationId} did not answer in ${Math.round(state.timeout / 100) / 10} seconds. It may still complete.`
+        : `The API failed to handle the request to ${operationId}.`,
+    );
+  } finally {
+    clearTimeout(timer);
+    request.signal?.removeEventListener('abort', stop);
   }
   if (received.status === 401 && state.oauth) {
     throw new Unauthorized();
   }
   return responseResult(state, catalog, operation, received);
+}
+
+/**
+ * Whether the request reaches the operation, and only that one, however the path is read. Frameworks hand the
+ * path to the app as it was sent or decoded, and the router of the API then drops whitespace around it.
+ */
+function reachesOnly(state: ServerState, operation: Operation, routed: ReturnType<typeof routerRequest>): boolean {
+  const match = (path: string) => {
+    const matched = state.api.matchOperation({ ...routed, path });
+    // operationIds can be used twice in a definition. The path and the method can't
+    return matched ? matched.path === operation.path && matched.method === operation.method : undefined;
+  };
+  try {
+    const [path] = routed.path.split('?');
+    const decoded = decodeURI(path);
+    const fullyDecoded = decodeURIComponent(path);
+    return (
+      match(routed.path) === true &&
+      (decoded === path || match(decoded) === true) &&
+      // a path with an encoded slash is fine, unless it is another operation once decoded
+      (fullyDecoded === decoded || match(fullyDecoded) !== false)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function trimmed(value: unknown): unknown {
+  if (typeof value === 'string') {
+    return value.trim();
+  }
+  return Array.isArray(value) ? value.map((item) => (typeof item === 'string' ? item.trim() : item)) : value;
+}
+
+/**
+ * Whether there is a number JSON can't carry anywhere in the value
+ */
+function hasNonFiniteNumber(value: unknown): boolean {
+  const pending = [value];
+  while (pending.length) {
+    const item = pending.pop();
+    if (typeof item === 'number' && !Number.isFinite(item)) {
+      return true;
+    }
+    if (item && typeof item === 'object') {
+      for (const child of Object.values(item)) {
+        pending.push(child);
+      }
+    }
+  }
+  return false;
 }
 
 const isPrototypeKey = (key: string) => key in Object.prototype;
@@ -1410,15 +1602,27 @@ function prepareBody(
     }
     const isScalar = (item: unknown) => ['string', 'number', 'boolean'].includes(typeof item);
     for (const [name, value] of Object.entries(body as object)) {
-      if (isPrototypeKey(name) || hasBrackets(name) || !(Array.isArray(value) ? value : [value]).every(isScalar)) {
+      if (
+        isPrototypeKey(name) ||
+        hasBrackets(name) ||
+        /["\r\n]/.test(name) ||
+        !(Array.isArray(value) ? value : [value]).every(isScalar)
+      ) {
         return {
           error:
-            `Form field "${name}" can't be sent. Field names can't have brackets or be names of built-in object ` +
-            'properties, and values must be strings, numbers, booleans or arrays of them.',
+            `Form field "${name}" can't be sent. Field names can't have brackets, quotes or line breaks, or be ` +
+            'names of built-in object properties, and values must be strings, numbers, booleans or arrays of them.',
         };
       }
     }
-    return { value: body };
+    if (type !== 'multipart/form-data') {
+      return { value: body };
+    }
+    // multipart bodies are sent with CRLF line breaks. Validated the same way
+    const lineBreaks = (item: unknown) => (typeof item === 'string' ? item.replace(/\r\n|\r|\n/g, '\r\n') : item);
+    return {
+      value: _.mapValues(body as object, (value) => (Array.isArray(value) ? value.map(lineBreaks) : lineBreaks(value))),
+    };
   }
   // anything else is sent as text, as it is
   if (typeof body !== 'string') {
@@ -1427,20 +1631,41 @@ function prepareBody(
   return { value: body };
 }
 
+// the media types the validator of the API reads a body schema from: the first one an operation has
+const VALIDATED_MEDIA_TYPES = ['application/json', 'multipart/form-data', 'application/x-www-form-urlencoded'];
+
 /**
- * Validates a JSON body of a media type other than application/json, such as application/merge-patch+json.
- * The validator of the API only knows application/json and form bodies.
+ * Whether the validator of the API checks bodies of this media type for the operation
  */
-function jsonBodyErrors(state: ServerState, operation: Operation, mediaType: string | undefined, body: unknown): any[] {
+function validatorCovers(operation: Operation, mediaType: string | undefined): boolean {
+  const content = (operation.requestBody as RequestBodyObject | undefined)?.content || {};
+  return mediaType === undefined || mediaType === VALIDATED_MEDIA_TYPES.find((type) => content[type]);
+}
+
+const isBodyError = (error: any) =>
+  String(error?.instancePath || '').startsWith('/requestBody') ||
+  error?.schemaPath === '#/requestBody' ||
+  (!error?.instancePath && error?.params?.missingProperty === 'requestBody');
+
+/**
+ * Validates a body the validator of the API has no schema for: JSON and form bodies of a media type it doesn't
+ * read, such as application/merge-patch+json, or of one it passes over for another media type of the operation.
+ */
+function bodyErrors(state: ServerState, operation: Operation, mediaType: string | undefined, body: unknown): any[] {
   const type = baseMediaType(mediaType);
   const validator = state.api.validator;
-  if (!type || type === 'application/json' || !isJsonMediaType(type) || !validator) {
+  if (!type || !validator || !(isJsonMediaType(type) || FORM_MEDIA_TYPES.has(type))) {
+    // text and binary bodies are not validated
     return [];
   }
   let validators = state.bodyValidators.get(operation);
   if (!validators) {
     const requestBody = operation.requestBody as RequestBodyObject;
-    const schema = requestBody?.content?.[mediaType as string]?.schema;
+    // a copy: building a validator changes the schema it is given
+    const schema = _.cloneDeep(requestBody?.content?.[mediaType as string]?.schema);
+    if (schema && isJsonMediaType(type)) {
+      withoutBinaryFormat(schema);
+    }
     validators = schema
       ? (validator.buildRequestValidatorsForOperation({
           operationId: operation.operationId,
@@ -1457,6 +1682,25 @@ function jsonBodyErrors(state: ServerState, operation: Operation, mediaType: str
     errors.push(...(validate.errors || []));
   }
   return errors;
+}
+
+/**
+ * In a JSON body a binary string is a string like any other. The validator would stop requiring it
+ */
+function withoutBinaryFormat(schema: unknown) {
+  const seen = new Set<unknown>();
+  const pending = [schema];
+  while (pending.length) {
+    const item = pending.pop() as any;
+    if (!item || typeof item !== 'object' || seen.has(item)) {
+      continue;
+    }
+    seen.add(item);
+    if (item.type === 'string' && item.format === 'binary') {
+      delete item.format;
+    }
+    pending.push(...Object.values(item));
+  }
 }
 
 function responseResult(
@@ -1482,9 +1726,23 @@ function responseResult(
 
   const structured: JsonObject = { status: received.status, headers };
   const body = received.body;
-  if (Buffer.isBuffer(body)) {
+  if (received.cutOff && !Buffer.isBuffer(body)) {
+    // reading stopped at the limit. How much more there was is only known when the response said so
+    const length = Number(received.headers?.['content-length']);
+    const known = Number.isSafeInteger(length) && length > state.maxResponseBytes;
+    structured.body = typeof body === 'string' ? body : JSON.stringify(body);
+    structured.truncated = true;
+    if (known) {
+      structured.bytes = length;
+    }
+    structured.note =
+      `The response body is ${known ? `${length} bytes` : `larger than ${state.maxResponseBytes} bytes`}. ` +
+      `Only the first ${state.maxResponseBytes} are included, as text.`;
+  } else if (Buffer.isBuffer(body)) {
     structured.body = null;
-    structured.bytes = body.length;
+    if (!received.cutOff) {
+      structured.bytes = body.length;
+    }
     structured.note = 'The response body is binary and was left out.';
   } else if (body !== undefined) {
     const text = typeof body === 'string' ? body : JSON.stringify(body);

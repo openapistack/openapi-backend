@@ -85,6 +85,8 @@ export type App =
 export interface OutgoingRequest extends SentRequest {
   /** the body the way a body parser would pass it to api.handleRequest() */
   parsedBody?: unknown;
+  /** stops the request, where the transport can stop one */
+  signal?: AbortSignal;
 }
 
 /** header values, serialized with the simple style */
@@ -392,6 +394,8 @@ export interface ReceivedResponse {
   body: unknown;
   /** set when the content-type says JSON, but the body isn't valid JSON */
   invalidJson?: boolean;
+  /** set when reading stopped at the size limit, and the body is only its start */
+  cutOff?: boolean;
 }
 
 /** turns what api.handleRequest() returns into a response */
@@ -407,11 +411,13 @@ export function createTransport(
   api: OpenAPIBackend<any>,
   app: App | undefined,
   transformResponse: TransformResponse | undefined,
-  caller: { name: string; docs: string } = {
+  caller: { name: string; docs: string; maxResponseBytes?: number } = {
     name: 'createTestClient()',
     docs: 'https://openapistack.co/docs/openapi-backend/testing/frameworks',
   },
 ): Transport {
+  // where the transport reads the response itself, it stops reading after this many bytes
+  const limit = caller.maxResponseBytes;
   if (app === undefined) {
     if (typeof transformResponse !== 'function') {
       throw new TypeError(
@@ -428,7 +434,7 @@ export function createTransport(
           headers: request.headers,
           body: request.parsedBody,
         });
-        return readResponse(await transformResponse(result));
+        return readResponse(await transformResponse(result), limit);
       },
     };
   }
@@ -437,13 +443,16 @@ export function createTransport(
     const baseUrl = String(app).replace(/\/+$/, '');
     return {
       inProcess: false,
-      send: async (request) => readFetchResponse(await fetch(`${baseUrl}${request.url}`, fetchInit(request))),
+      send: async (request) => readFetchResponse(await fetch(`${baseUrl}${request.url}`, fetchInit(request)), limit),
     };
   }
 
   const candidate = app as any;
   if (typeof candidate.send === 'function') {
-    return { inProcess: true, send: async (request) => readResponse(await candidate.send(toSentRequest(request))) };
+    return {
+      inProcess: true,
+      send: async (request) => readResponse(await candidate.send(toSentRequest(request)), limit),
+    };
   }
   if (typeof candidate.inject === 'function') {
     // Fastify, Hapi
@@ -469,29 +478,32 @@ export function createTransport(
     return {
       inProcess: true,
       send: async (request) =>
-        readFetchResponse(await candidate.fetch(new Request(`http://localhost${request.url}`, fetchInit(request)))),
+        readFetchResponse(
+          await candidate.fetch(new Request(`http://localhost${request.url}`, fetchInit(request))),
+          limit,
+        ),
     };
   }
   if (typeof candidate.callback === 'function') {
     // Koa
-    return nodeTransport(candidate.callback());
+    return nodeTransport(candidate.callback(), limit);
   }
   if (app instanceof http.Server) {
     const [listener] = app.listeners('request') as NodeRequestListener[];
     if (!listener) {
       throw new TypeError(`${caller.name}: the http.Server passed as \`app\` has no request listener`);
     }
-    return nodeTransport(listener);
+    return nodeTransport(listener, limit);
   }
   if (typeof app === 'function') {
     // Express, Connect and other Node.js request listeners
-    return nodeTransport(app as NodeRequestListener);
+    return nodeTransport(app as NodeRequestListener, limit);
   }
   throw new TypeError(`${caller.name}: unsupported \`app\`. See ${caller.docs}`);
 }
 
 export function toSentRequest(request: OutgoingRequest): SentRequest {
-  return _.omit(request, ['parsedBody']) as SentRequest;
+  return _.omit(request, ['parsedBody', 'signal']) as SentRequest;
 }
 
 export function fetchInit(request: OutgoingRequest): RequestInit {
@@ -500,13 +512,14 @@ export function fetchInit(request: OutgoingRequest): RequestInit {
     method: request.method,
     headers: _.omit(request.headers, ['content-length']),
     body: hasBody ? request.body : undefined,
+    ...(request.signal ? { signal: request.signal } : {}),
   };
 }
 
 /**
  * Serves a Node.js request listener on a random local port, and sends requests to it
  */
-export function nodeTransport(listener: NodeRequestListener): Transport {
+export function nodeTransport(listener: NodeRequestListener, limit?: number): Transport {
   let address: Promise<AddressInfo> | undefined;
   const listen = () => {
     if (!address) {
@@ -536,16 +549,42 @@ export function nodeTransport(listener: NodeRequestListener): Transport {
             path: request.url,
             headers: request.headers,
             agent: false,
+            ...(request.signal ? { signal: request.signal } : {}),
           },
           (res) => {
             const chunks: Buffer[] = [];
-            res.on('data', (chunk: Buffer) => chunks.push(chunk));
-            res.on('error', reject);
-            res.on('end', () =>
-              resolve(
-                readResponse({ status: res.statusCode || 0, headers: res.headers as any, body: Buffer.concat(chunks) }),
-              ),
-            );
+            let size = 0;
+            let cutOff = false;
+            const finish = () => {
+              try {
+                const response = {
+                  status: res.statusCode || 0,
+                  headers: res.headers as any,
+                  body: Buffer.concat(chunks),
+                };
+                resolve({ ...readResponse(response), ...(cutOff ? { cutOff } : {}) });
+              } catch (error) {
+                // a body too large to turn into a string, for example
+                reject(error);
+              }
+            };
+            res.on('data', (chunk: Buffer) => {
+              if (cutOff) {
+                return;
+              }
+              if (limit !== undefined && size + chunk.length > limit) {
+                // enough: stop reading, so a response without an end can't fill the memory
+                chunks.push(chunk.subarray(0, limit - size));
+                cutOff = true;
+                res.destroy();
+                finish();
+                return;
+              }
+              size += chunk.length;
+              chunks.push(chunk);
+            });
+            res.on('error', (error) => (cutOff ? undefined : reject(error)));
+            res.on('end', finish);
           },
         );
         req.on('error', reject);
@@ -562,18 +601,43 @@ export function nodeTransport(listener: NodeRequestListener): Transport {
  * Reading responses
  */
 
-export async function readFetchResponse(response: Response): Promise<ReceivedResponse> {
+export async function readFetchResponse(response: Response, limit?: number): Promise<ReceivedResponse> {
   const headers: { [name: string]: string } = {};
   response.headers.forEach((value, name) => {
     const key = name.toLowerCase();
     headers[key] = headers[key] ? `${headers[key]}, ${value}` : value;
   });
-  return readResponse({ status: response.status, headers, body: Buffer.from(await response.arrayBuffer()) });
+  if (limit === undefined || !response.body) {
+    return readResponse({ status: response.status, headers, body: Buffer.from(await response.arrayBuffer()) });
+  }
+  // stop reading after the limit, so a response without an end can't fill the memory
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let size = 0;
+  let cutOff = false;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done || !value) {
+      break;
+    }
+    if (size + value.length > limit) {
+      chunks.push(Buffer.from(value.subarray(0, limit - size)));
+      cutOff = true;
+      await reader.cancel().catch(() => undefined);
+      break;
+    }
+    size += value.length;
+    chunks.push(Buffer.from(value));
+  }
+  return {
+    ...readResponse({ status: response.status, headers, body: Buffer.concat(chunks) }),
+    ...(cutOff ? { cutOff } : {}),
+  };
 }
 
-export function readResponse(response: AdapterResponse | Response): any {
+export function readResponse(response: AdapterResponse | Response, limit?: number): any {
   if (typeof Response !== 'undefined' && response instanceof Response) {
-    return readFetchResponse(response);
+    return readFetchResponse(response, limit);
   }
   if (!response || typeof (response as AdapterResponse).status !== 'number') {
     throw new TypeError(
