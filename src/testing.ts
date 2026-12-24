@@ -13,7 +13,7 @@
 import * as http from 'http';
 import { randomUUID } from 'crypto';
 import * as _ from 'lodash';
-import type { ErrorObject, ValidateFunction } from 'ajv';
+import type { ValidateFunction } from 'ajv';
 import type { OpenAPIV3, OpenAPIV3_1 } from 'openapi-types';
 import { mock, SchemaLike } from 'mock-json-schema';
 import type { OpenAPIBackend, Context, SetMatchType } from './backend';
@@ -35,7 +35,9 @@ import {
   initialize,
   isJsonMediaType,
   preferredMediaType,
+  requestValidationIssue,
   routerRequest,
+  schemaIssue,
   serializeQuery,
   toSentRequest,
   unknownOperationMessage,
@@ -858,52 +860,4 @@ function formatExchange(response: TestResponse) {
 function formatIssues(issues: ResponseValidationIssue[]) {
   const width = Math.max(...issues.map((issue) => issue.location.length));
   return issues.map((issue) => `  ${issue.location.padEnd(width)}  ${issue.message}`).join('\n');
-}
-
-/**
- * Turns a JSON pointer into a readable location, like body.tags[0].name
- */
-function readableLocation(prefix: string, pointer: string, property?: string) {
-  const segments = pointer
-    .split('/')
-    .slice(1)
-    .map((segment) => segment.replace(/~1/g, '/').replace(/~0/g, '~'));
-  if (property !== undefined) {
-    segments.push(property);
-  }
-  return segments.reduce((location, segment) => {
-    if (/^\d+$/.test(segment)) return `${location}[${segment}]`;
-    if (/^[A-Za-z_$][\w$-]*$/.test(segment)) return location ? `${location}.${segment}` : segment;
-    return `${location}[${JSON.stringify(segment)}]`;
-  }, prefix);
-}
-
-function errorMessage(error: ErrorObject) {
-  if (error.keyword === 'enum' && Array.isArray((error.params as any)?.allowedValues)) {
-    return `${error.message}: ${(error.params as any).allowedValues.join(', ')}`;
-  }
-  return error.message || error.keyword;
-}
-
-function schemaIssue(prefix: string, error: ErrorObject): ResponseValidationIssue {
-  const params = (error.params || {}) as any;
-  const property = error.keyword === 'required' ? params.missingProperty : undefined;
-  const extra = error.keyword === 'additionalProperties' ? params.additionalProperty : undefined;
-  return {
-    location: readableLocation(prefix, error.instancePath || '', property ?? extra),
-    message: errorMessage(error),
-  };
-}
-
-/**
- * Request validation errors point into { path, query, header, cookie, requestBody }
- */
-function requestValidationIssue(error: ErrorObject): ResponseValidationIssue {
-  const issue = schemaIssue('', error);
-  const location = issue.location
-    .replace(/^requestBody/, 'body')
-    .replace(/^path\b/, 'params')
-    .replace(/^header\b/, 'headers')
-    .replace(/^cookie\b/, 'cookies');
-  return { ...issue, location: location || 'body' };
 }

@@ -1,0 +1,1590 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
+
+import * as http from 'http';
+import type { AddressInfo } from 'net';
+import express from 'express';
+import Fastify from 'fastify';
+import { OpenAPIBackend, Context } from './backend';
+import { createMcpServer, lambda, McpResponse, McpServer, McpServerOptions, MCP_PROTOCOL_VERSION } from './mcp';
+
+const json = (schema: object) => ({ content: { 'application/json': { schema } } });
+const ref = (name: string) => ({ $ref: `#/components/schemas/${name}` });
+
+const createDefinition = (): any => ({
+  openapi: '3.1.0',
+  info: { title: 'Pet Store', version: '1.2.3', description: 'An API for pets and their owners.' },
+  paths: {
+    '/pets': {
+      get: {
+        operationId: 'getPets',
+        summary: 'List pets',
+        tags: ['pets'],
+        parameters: [
+          {
+            name: 'limit',
+            in: 'query',
+            description: 'How many pets to return',
+            schema: { type: 'integer', minimum: 1 },
+          },
+          { name: 'tags', in: 'query', explode: false, schema: { type: 'array', items: { type: 'string' } } },
+          { name: 'x-request-id', in: 'header', schema: { type: 'string' } },
+          { name: 'x-api-key', in: 'header', schema: { type: 'string' } },
+        ],
+        responses: {
+          200: {
+            description: 'Pets',
+            headers: { 'x-total-count': { schema: { type: 'integer' } } },
+            ...json({ type: 'array', items: ref('Pet') }),
+          },
+        },
+      },
+      post: {
+        operationId: 'createPet',
+        summary: 'Create a pet',
+        tags: ['pets'],
+        security: [{ jwt: [] }],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': { schema: ref('NewPet'), example: { name: 'Garfield', type: 'cat' } },
+          },
+        },
+        responses: { 201: { description: 'Created', ...json(ref('Pet')) }, 401: { description: 'Unauthorized' } },
+      },
+    },
+    '/pets/search': {
+      post: {
+        operationId: 'searchPets',
+        summary: 'Search pets',
+        tags: ['pets'],
+        'x-mcp': { access: 'read' },
+        requestBody: { required: true, ...json({ type: 'object', properties: { name: { type: 'string' } } }) },
+        responses: { 200: { description: 'Pets', ...json({ type: 'array', items: ref('Pet') }) } },
+      },
+    },
+    '/pets/{id}': {
+      parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'integer' } }],
+      get: {
+        operationId: 'getPetById',
+        summary: 'Get a pet by id',
+        tags: ['pets'],
+        responses: { 200: { description: 'Pet', ...json(ref('Pet')) }, 404: { description: 'Not found' } },
+      },
+      put: {
+        operationId: 'replacePet',
+        summary: 'Replace a pet',
+        tags: ['pets'],
+        requestBody: { required: true, ...json(ref('NewPet')) },
+        responses: { 200: { description: 'Pet', ...json(ref('Pet')) } },
+      },
+      delete: {
+        operationId: 'deletePetById',
+        summary: 'Delete a pet',
+        tags: ['pets'],
+        deprecated: true,
+        responses: { 204: { description: 'Deleted' } },
+      },
+    },
+    '/owners/{name}': {
+      get: {
+        operationId: 'getOwner',
+        summary: 'Get an owner',
+        description: 'Returns the person a pet belongs to',
+        tags: ['owners'],
+        security: [{ jwt: [] }],
+        parameters: [{ name: 'name', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: { 200: { description: 'Owner' }, 401: { description: 'Unauthorized' } },
+      },
+    },
+    '/owners/me': {
+      get: { operationId: 'getCurrentOwner', tags: ['owners'], responses: { 200: { description: 'Me' } } },
+    },
+    '/categories': {
+      get: {
+        operationId: 'getCategories',
+        summary: 'List the category tree',
+        responses: { 200: { description: 'Categories', ...json({ type: 'array', items: ref('Category') }) } },
+      },
+    },
+    '/big': {
+      get: { operationId: 'getBig', responses: { 200: { description: 'A lot of text' } } },
+    },
+    '/internal/reindex': {
+      'x-mcp': { access: 'none' },
+      post: { operationId: 'reindex', responses: { 202: { description: 'Started' } } },
+    },
+    '/unnamed': {
+      get: { responses: { 200: { description: 'No operationId' } } },
+    },
+  },
+  components: {
+    securitySchemes: {
+      jwt: { type: 'http', scheme: 'bearer' },
+      key: { type: 'apiKey', in: 'header', name: 'X-Api-Key' },
+    },
+    schemas: {
+      Pet: {
+        type: 'object',
+        required: ['id', 'name', 'type'],
+        properties: {
+          id: { type: 'integer' },
+          name: { type: 'string' },
+          type: { type: 'string', enum: ['cat', 'dog'] },
+        },
+      },
+      NewPet: {
+        type: 'object',
+        required: ['name', 'type'],
+        additionalProperties: false,
+        properties: { name: { type: 'string', minLength: 1 }, type: { type: 'string', enum: ['cat', 'dog'] } },
+      },
+      Category: {
+        type: 'object',
+        properties: { name: { type: 'string' }, children: { type: 'array', items: ref('Category') } },
+      },
+    },
+  },
+});
+
+interface Setup {
+  api: OpenAPIBackend<any>;
+  app: express.Express;
+  mcp: McpServer;
+  /** the requests that reached api.handleRequest() */
+  seen: { operationId: string; headers: any }[];
+}
+
+async function setup(options: McpServerOptions = {}, definition = createDefinition(), quick = true): Promise<Setup> {
+  const seen: Setup['seen'] = [];
+  const api = new OpenAPIBackend({ definition, strict: true, quick });
+  const garfield = { id: 1, name: 'Garfield', type: 'cat' };
+  api.register({
+    getPets: (c: Context, _req: express.Request, res: express.Response) =>
+      res.set('x-total-count', '1').set('set-cookie', 'session=secret').set('x-internal', 'yes').json([garfield]),
+    createPet: (c: Context, _req: express.Request, res: express.Response) =>
+      res.status(201).json({ id: 2, ...c.request.requestBody }),
+    searchPets: (_c: Context, _req: express.Request, res: express.Response) => res.json([garfield]),
+    getPetById: (c: Context, _req: express.Request, res: express.Response) =>
+      Number(c.request.params.id) === 1 ? res.json(garfield) : res.status(404).json({ message: 'no such pet' }),
+    replacePet: (c: Context, _req: express.Request, res: express.Response) =>
+      res.json({ id: Number(c.request.params.id), ...c.request.requestBody }),
+    deletePetById: (_c: Context, _req: express.Request, res: express.Response) => res.status(204).end(),
+    getOwner: (c: Context, _req: express.Request, res: express.Response) =>
+      res.json({ name: c.request.params.name, user: c.security.jwt.user }),
+    getCurrentOwner: (_c: Context, _req: express.Request, res: express.Response) => res.json({ name: 'me' }),
+    getCategories: (_c: Context, _req: express.Request, res: express.Response) => res.json([]),
+    getBig: (_c: Context, _req: express.Request, res: express.Response) =>
+      res.type('text/plain').send('x'.repeat(5000)),
+    reindex: (_c: Context, _req: express.Request, res: express.Response) => res.status(202).end(),
+    postRoutingHandler: (c: Context) => {
+      seen.push({ operationId: c.operation?.operationId as string, headers: c.request.headers });
+    },
+    unauthorizedHandler: (_c: Context, _req: express.Request, res: express.Response) =>
+      res.status(401).set('www-authenticate', 'Bearer realm="pets"').json({ message: 'unauthorized' }),
+    validationFail: (c: Context, _req: express.Request, res: express.Response) =>
+      res.status(400).json({ message: 'invalid', errors: c.validation.errors }),
+    notFound: (_c: Context, _req: express.Request, res: express.Response) =>
+      res.status(404).json({ message: 'not found' }),
+  });
+  api.registerSecurityHandler('jwt', (c: Context) =>
+    c.request.headers['authorization'] === 'Bearer good-token' ? { user: 'jon' } : false,
+  );
+  await api.init();
+
+  const app = express();
+  app.use(express.json());
+  const mcp = createMcpServer(api, { app, ...options });
+  app.use('/mcp', mcp.node);
+  app.use((req, res) => api.handleRequest(req as any, req, res));
+  return { api, app, mcp, seen };
+}
+
+let nextId = 1;
+
+/**
+ * Sends a JSON-RPC request the way a 2026-07-28 client does
+ */
+async function rpc(
+  mcp: McpServer,
+  method: string,
+  params: any = {},
+  headers: { [name: string]: string } = {},
+): Promise<McpResponse & { body: any }> {
+  return mcp.handleRequest({
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'mcp-protocol-version': MCP_PROTOCOL_VERSION,
+      'mcp-method': method,
+      ...(method === 'tools/call' ? { 'mcp-name': params.name } : {}),
+      ...headers,
+    },
+    body: {
+      jsonrpc: '2.0',
+      id: nextId++,
+      method,
+      params: {
+        ...params,
+        _meta: {
+          'io.modelcontextprotocol/protocolVersion': MCP_PROTOCOL_VERSION,
+          'io.modelcontextprotocol/clientCapabilities': {},
+        },
+      },
+    },
+  }) as any;
+}
+
+async function callTool(mcp: McpServer, name: string, args: any = {}, headers: { [name: string]: string } = {}) {
+  const res = await rpc(mcp, 'tools/call', { name, arguments: args }, headers);
+  expect(res.status).toBe(200);
+  expect(res.body.error).toBeUndefined();
+  return res.body.result as { content: { type: string; text: string }[]; structuredContent?: any; isError?: boolean };
+}
+
+const errorText = (result: { content: { text: string }[]; isError?: boolean }) => {
+  expect(result.isError).toBe(true);
+  return result.content[0].text;
+};
+
+const operationIds = (result: { structuredContent?: any }) =>
+  result.structuredContent.operations.map((operation: any) => operation.operationId);
+
+describe('createMcpServer', () => {
+  describe('options', () => {
+    test('needs an app or transformResponse', async () => {
+      const api = new OpenAPIBackend({ definition: createDefinition() });
+      expect(() => createMcpServer(api)).toThrow(/createMcpServer\(\): pass the app/);
+    });
+
+    test('rejects an unknown access level', async () => {
+      const api = new OpenAPIBackend({ definition: createDefinition() });
+      expect(() => createMcpServer(api, { app: express(), access: 'write' as any })).toThrow(/`access` must be/);
+    });
+
+    test('rejects incomplete oauth options', async () => {
+      const api = new OpenAPIBackend({ definition: createDefinition() });
+      const app = express();
+      expect(() =>
+        createMcpServer(api, { app, oauth: { resource: 'not a url', authorizationServers: ['https://auth'] } }),
+      ).toThrow(/`oauth.resource` must be the URL/);
+      expect(() =>
+        createMcpServer(api, { app, oauth: { resource: 'https://api.example.com/mcp', authorizationServers: [] } }),
+      ).toThrow(/`oauth.authorizationServers` must list/);
+    });
+  });
+
+  describe('protocol', () => {
+    test('server/discover describes the server', async () => {
+      const { mcp } = await setup();
+      const res = await rpc(mcp, 'server/discover');
+      expect(res.status).toBe(200);
+      expect(res.headers['content-type']).toBe('application/json');
+      expect(res.body.result).toMatchObject({
+        resultType: 'complete',
+        supportedVersions: ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26'],
+        capabilities: { tools: {} },
+        ttlMs: 3600000,
+        cacheScope: 'public',
+        _meta: { 'io.modelcontextprotocol/serverInfo': { name: 'Pet Store', version: '1.2.3' } },
+      });
+      expect(res.body.result.instructions).toContain('Pet Store');
+      expect(res.body.result.instructions).toContain('Only read operations are available');
+    });
+
+    test('uses the instructions option', async () => {
+      const { mcp } = await setup({ instructions: 'Be kind to the pets.' });
+      const res = await rpc(mcp, 'server/discover');
+      expect(res.body.result.instructions).toBe('Be kind to the pets.');
+    });
+
+    test('tools/list exposes three tools by default, and reads only', async () => {
+      const { mcp } = await setup();
+      const res = await rpc(mcp, 'tools/list');
+      const tools = res.body.result.tools;
+      expect(tools.map((tool: any) => tool.name)).toEqual([
+        'search_operations',
+        'describe_operation',
+        'call_read_operation',
+      ]);
+      expect(tools.every((tool: any) => tool.annotations.readOnlyHint === true)).toBe(true);
+      expect(tools.every((tool: any) => tool.inputSchema.type === 'object')).toBe(true);
+      expect(res.body.result).toMatchObject({ resultType: 'complete', ttlMs: 3600000, cacheScope: 'public' });
+      // the search tool tells the model what the API is about
+      expect(tools[0].description).toContain('Pet Store 1.2.3. An API for pets and their owners. 7 operations.');
+      expect(tools[0].description).toContain('Tags: pets (3), owners (2).');
+      expect(tools[0].inputSchema.properties.access).toBeUndefined();
+    });
+
+    test('tools/list adds the write tool with access: read-write', async () => {
+      const { mcp } = await setup({ access: 'read-write' });
+      const tools = (await rpc(mcp, 'tools/list')).body.result.tools;
+      expect(tools.map((tool: any) => tool.name)).toEqual([
+        'search_operations',
+        'describe_operation',
+        'call_read_operation',
+        'call_write_operation',
+      ]);
+      expect(tools[2].annotations).toEqual({ readOnlyHint: true, idempotentHint: true });
+      expect(tools[3].annotations).toEqual({ readOnlyHint: false, destructiveHint: true, idempotentHint: false });
+    });
+
+    test('tools/list has one call tool with split: false', async () => {
+      const readWrite = await setup({ access: 'read-write', split: false });
+      const tools = (await rpc(readWrite.mcp, 'tools/list')).body.result.tools;
+      expect(tools.map((tool: any) => tool.name)).toEqual([
+        'search_operations',
+        'describe_operation',
+        'call_operation',
+      ]);
+      expect(tools[2].annotations.readOnlyHint).toBe(false);
+
+      const readOnly = await setup({ split: false });
+      const readTools = (await rpc(readOnly.mcp, 'tools/list')).body.result.tools;
+      expect(readTools[2].annotations.readOnlyHint).toBe(true);
+    });
+
+    test('answers unknown methods with 404 and method not found', async () => {
+      const { mcp } = await setup();
+      const res = await rpc(mcp, 'resources/list');
+      expect(res.status).toBe(404);
+      expect(res.body.error.code).toBe(-32601);
+    });
+
+    test('answers unknown tools with invalid params', async () => {
+      const { mcp } = await setup();
+      const res = await rpc(mcp, 'tools/call', { name: 'call_write_operation', arguments: {} });
+      expect(res.body.error).toMatchObject({ code: -32602, message: 'Unknown tool: call_write_operation' });
+    });
+
+    test('accepts notifications with 202 and no body', async () => {
+      const { mcp } = await setup();
+      const res = await mcp.handleRequest({
+        method: 'POST',
+        headers: {},
+        body: { jsonrpc: '2.0', method: 'notifications/initialized' },
+      });
+      expect(res).toEqual({ status: 202, headers: {} });
+    });
+
+    test('only accepts POST', async () => {
+      const { mcp } = await setup();
+      for (const method of ['GET', 'DELETE', 'PUT']) {
+        const res = await mcp.handleRequest({ method, headers: {} });
+        expect(res.status).toBe(405);
+        expect(res.headers.allow).toBe('POST');
+      }
+    });
+
+    test('rejects a body that is not JSON', async () => {
+      const { mcp } = await setup();
+      const res: any = await mcp.handleRequest({ method: 'POST', headers: {}, body: '{"jsonrpc":' });
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe(-32700);
+    });
+
+    test('rejects batches and other invalid requests', async () => {
+      const { mcp } = await setup();
+      const bodies = [
+        [],
+        [{ jsonrpc: '2.0', id: 1, method: 'ping' }],
+        'null',
+        { id: 1, method: 'ping' },
+        { jsonrpc: '2.0', id: 1 },
+      ];
+      for (const body of bodies) {
+        const res: any = await mcp.handleRequest({ method: 'POST', headers: {}, body });
+        expect(res.status).toBe(400);
+        expect(res.body.error.code).toBe(-32600);
+      }
+      const badId: any = await mcp.handleRequest({
+        method: 'POST',
+        headers: {},
+        body: { jsonrpc: '2.0', id: {}, method: 'ping' },
+      });
+      expect(badId.body.error.code).toBe(-32600);
+      const badParams: any = await mcp.handleRequest({
+        method: 'POST',
+        headers: {},
+        body: { jsonrpc: '2.0', id: 1, method: 'ping', params: [1] },
+      });
+      expect(badParams.body.error.code).toBe(-32602);
+    });
+
+    test('parses string and Buffer bodies', async () => {
+      const { mcp } = await setup();
+      const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' });
+      for (const value of [body, Buffer.from(body)]) {
+        const res: any = await mcp.handleRequest({ method: 'POST', headers: {}, body: value });
+        expect(res.body).toEqual({ jsonrpc: '2.0', id: 1, result: {} });
+      }
+    });
+
+    test('never rejects', async () => {
+      const { mcp } = await setup();
+      const res: any = await mcp.handleRequest(undefined as any);
+      expect(res.status).toBe(500);
+      expect(res.body.error).toEqual({ code: -32603, message: 'Internal error' });
+    });
+
+    describe('headers', () => {
+      test('rejects an unsupported protocol version, naming the supported ones', async () => {
+        const { mcp } = await setup();
+        const res: any = await mcp.handleRequest({
+          method: 'POST',
+          headers: { 'mcp-protocol-version': '1900-01-01', 'mcp-method': 'tools/list' },
+          body: {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/list',
+            params: { _meta: { 'io.modelcontextprotocol/protocolVersion': '1900-01-01' } },
+          },
+        });
+        expect(res.status).toBe(400);
+        expect(res.body.error).toMatchObject({
+          code: -32022,
+          data: { supported: ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26'], requested: '1900-01-01' },
+        });
+      });
+
+      test('rejects a version header that disagrees with the body', async () => {
+        const { mcp } = await setup();
+        const res = await rpc(mcp, 'tools/list', {}, { 'mcp-protocol-version': '2025-11-25' });
+        expect(res.status).toBe(400);
+        expect(res.body.error.code).toBe(-32020);
+      });
+
+      test('rejects a stateless request without the version header', async () => {
+        const { mcp } = await setup();
+        const res: any = await mcp.handleRequest({
+          method: 'POST',
+          headers: { 'mcp-method': 'tools/list' },
+          body: {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/list',
+            params: { _meta: { 'io.modelcontextprotocol/protocolVersion': MCP_PROTOCOL_VERSION } },
+          },
+        });
+        expect(res.status).toBe(400);
+        expect(res.body.error.code).toBe(-32020);
+      });
+
+      test('rejects a request without the version in _meta', async () => {
+        const { mcp } = await setup();
+        const res: any = await mcp.handleRequest({
+          method: 'POST',
+          headers: { 'mcp-protocol-version': MCP_PROTOCOL_VERSION, 'mcp-method': 'tools/list' },
+          body: { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+        });
+        expect(res.status).toBe(400);
+        expect(res.body.error.code).toBe(-32602);
+      });
+
+      test('rejects Mcp-Method and Mcp-Name headers that are missing or disagree with the body', async () => {
+        const { mcp } = await setup();
+        const wrongMethod = await rpc(mcp, 'tools/list', {}, { 'mcp-method': 'tools/call' });
+        expect(wrongMethod.status).toBe(400);
+        expect(wrongMethod.body.error.code).toBe(-32020);
+
+        const call = { name: 'search_operations', arguments: {} };
+        const wrongName = await rpc(mcp, 'tools/call', call, { 'mcp-name': 'describe_operation' });
+        expect(wrongName.status).toBe(400);
+        expect(wrongName.body.error.code).toBe(-32020);
+
+        const noName = await rpc(mcp, 'tools/call', call, { 'mcp-name': undefined as any });
+        expect(noName.body.error.code).toBe(-32020);
+        const noMethod = await rpc(mcp, 'tools/list', {}, { 'mcp-method': undefined as any });
+        expect(noMethod.body.error.code).toBe(-32020);
+      });
+
+      test('decodes a base64 Mcp-Name header, and reads header names in any case', async () => {
+        const { mcp } = await setup();
+        const encoded = `=?base64?${Buffer.from('search_operations').toString('base64')}?=`;
+        const res: any = await mcp.handleRequest({
+          method: 'POST',
+          headers: { 'MCP-Protocol-Version': MCP_PROTOCOL_VERSION, 'Mcp-Method': 'tools/call', 'Mcp-Name': encoded },
+          body: {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: {
+              name: 'search_operations',
+              arguments: {},
+              _meta: { 'io.modelcontextprotocol/protocolVersion': MCP_PROTOCOL_VERSION },
+            },
+          },
+        });
+        expect(res.status).toBe(200);
+        expect(res.body.result.structuredContent.total).toBe(7);
+      });
+    });
+
+    describe('origin', () => {
+      test('rejects requests from browser origins by default', async () => {
+        const { mcp } = await setup();
+        const res = await rpc(mcp, 'tools/list', {}, { origin: 'https://evil.example' });
+        expect(res.status).toBe(403);
+      });
+
+      test('allows the origins in allowedOrigins', async () => {
+        const { mcp } = await setup({ allowedOrigins: ['https://app.example.com'] });
+        expect((await rpc(mcp, 'tools/list', {}, { origin: 'https://app.example.com' })).status).toBe(200);
+        expect((await rpc(mcp, 'tools/list', {}, { origin: 'https://evil.example' })).status).toBe(403);
+      });
+
+      test('allows any origin with *', async () => {
+        const { mcp } = await setup({ allowedOrigins: ['*'] });
+        expect((await rpc(mcp, 'tools/list', {}, { origin: 'https://anything.example' })).status).toBe(200);
+      });
+    });
+
+    describe('older clients', () => {
+      const legacy = (mcp: McpServer, body: any, headers: any = {}) =>
+        mcp.handleRequest({ method: 'POST', headers, body }) as any;
+
+      test('answers initialize without creating a session', async () => {
+        const { mcp } = await setup();
+        const res = await legacy(mcp, {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'old', version: '1' } },
+        });
+        expect(res.status).toBe(200);
+        expect(res.headers['mcp-session-id']).toBeUndefined();
+        expect(res.body.result).toMatchObject({
+          protocolVersion: '2025-06-18',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'Pet Store', version: '1.2.3' },
+        });
+        expect(res.body.result.resultType).toBeUndefined();
+      });
+
+      test('offers the latest handshake revision when the requested one is unknown', async () => {
+        const { mcp } = await setup();
+        const res = await legacy(mcp, {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: '2024-11-05' },
+        });
+        expect(res.body.result.protocolVersion).toBe('2025-11-25');
+      });
+
+      test('serves tools to clients that send an older version header, or none', async () => {
+        const { mcp } = await setup();
+        for (const headers of [{ 'mcp-protocol-version': '2025-11-25' }, {}]) {
+          const list = await legacy(mcp, { jsonrpc: '2.0', id: 2, method: 'tools/list' }, headers);
+          expect(list.body.result.tools).toHaveLength(3);
+          expect(list.body.result.resultType).toBeUndefined();
+          const call = await legacy(
+            mcp,
+            {
+              jsonrpc: '2.0',
+              id: 3,
+              method: 'tools/call',
+              params: { name: 'call_read_operation', arguments: { operationId: 'getPetById', params: { id: 1 } } },
+            },
+            headers,
+          );
+          expect(call.body.result.structuredContent.body).toEqual({ id: 1, name: 'Garfield', type: 'cat' });
+          const unknown = await legacy(mcp, { jsonrpc: '2.0', id: 4, method: 'resources/list' }, headers);
+          expect(unknown.status).toBe(200);
+          expect(unknown.body.error.code).toBe(-32601);
+        }
+        expect((await legacy(mcp, { jsonrpc: '2.0', id: 5, method: 'ping' })).body.result).toEqual({});
+      });
+
+      test('with legacy: false, names the supported versions instead', async () => {
+        const { mcp } = await setup({ legacy: false });
+        const init = await legacy(mcp, {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: '2025-11-25' },
+        });
+        expect(init.status).toBe(400);
+        expect(init.body.error).toMatchObject({
+          code: -32022,
+          data: { supported: ['2026-07-28'], requested: '2025-11-25' },
+        });
+
+        const old = await legacy(
+          mcp,
+          { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+          { 'mcp-protocol-version': '2025-11-25' },
+        );
+        expect(old.body.error.code).toBe(-32022);
+        const none = await legacy(mcp, { jsonrpc: '2.0', id: 3, method: 'tools/list' });
+        expect(none.status).toBe(400);
+        expect(none.body.error.code).toBe(-32020);
+
+        const discover = await rpc(mcp, 'server/discover');
+        expect(discover.body.result.supportedVersions).toEqual(['2026-07-28']);
+      });
+    });
+  });
+
+  describe('search_operations', () => {
+    test('lists every exposed operation without a query, in definition order', async () => {
+      const { mcp } = await setup({ access: 'read-write' });
+      const result = await callTool(mcp, 'search_operations');
+      expect(operationIds(result)).toEqual([
+        'getPets',
+        'createPet',
+        'searchPets',
+        'getPetById',
+        'replacePet',
+        'deletePetById',
+        'getOwner',
+        'getCurrentOwner',
+        'getCategories',
+        'getBig',
+      ]);
+      expect(result.structuredContent.total).toBe(10);
+      expect(result.structuredContent.operations[0]).toEqual({
+        operationId: 'getPets',
+        method: 'GET',
+        path: '/pets',
+        summary: 'List pets',
+        access: 'read',
+        tags: ['pets'],
+      });
+      // the same content as text, for clients that don't read structured content
+      expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
+    });
+
+    test('hides writes, access: none operations and operations without an operationId', async () => {
+      const { mcp } = await setup();
+      const result = await callTool(mcp, 'search_operations');
+      expect(operationIds(result)).toEqual([
+        'getPets',
+        'searchPets',
+        'getPetById',
+        'getOwner',
+        'getCurrentOwner',
+        'getCategories',
+        'getBig',
+      ]);
+    });
+
+    test('ranks by keyword, with the operationId and summary first', async () => {
+      const { mcp } = await setup({ access: 'read-write' });
+      expect(operationIds(await callTool(mcp, 'search_operations', { query: 'create pet' }))[0]).toBe('createPet');
+      expect(operationIds(await callTool(mcp, 'search_operations', { query: 'owner' }))).toEqual([
+        'getOwner',
+        'getCurrentOwner',
+      ]);
+      // finds words in the description and in the path, and matches plurals
+      expect(operationIds(await callTool(mcp, 'search_operations', { query: 'person' }))).toEqual(['getOwner']);
+      expect(operationIds(await callTool(mcp, 'search_operations', { query: 'categories' }))).toEqual([
+        'getCategories',
+      ]);
+      expect(operationIds(await callTool(mcp, 'search_operations', { query: 'category' }))).toEqual(['getCategories']);
+      expect((await callTool(mcp, 'search_operations', { query: 'invoices' })).structuredContent).toEqual({
+        operations: [],
+        total: 0,
+      });
+    });
+
+    test('ranks deprecated operations last, and flags them', async () => {
+      const { mcp } = await setup({ access: 'read-write' });
+      const result = await callTool(mcp, 'search_operations', { query: 'delete pet' });
+      const operations = result.structuredContent.operations;
+      expect(operations[operations.length - 1]).toMatchObject({ operationId: 'deletePetById', deprecated: true });
+    });
+
+    test('filters by tag and access', async () => {
+      const { mcp } = await setup({ access: 'read-write' });
+      expect(operationIds(await callTool(mcp, 'search_operations', { tag: 'Owners' }))).toEqual([
+        'getOwner',
+        'getCurrentOwner',
+      ]);
+      expect(operationIds(await callTool(mcp, 'search_operations', { access: 'write' }))).toEqual([
+        'createPet',
+        'replacePet',
+        'deletePetById',
+      ]);
+      expect(
+        operationIds(await callTool(mcp, 'search_operations', { query: 'pet', access: 'read', tag: 'pets' })),
+      ).toEqual(expect.arrayContaining(['getPets', 'searchPets', 'getPetById']));
+    });
+
+    test('pages with limit and cursor', async () => {
+      const { mcp } = await setup();
+      const first = await callTool(mcp, 'search_operations', { limit: 3 });
+      expect(operationIds(first)).toEqual(['getPets', 'searchPets', 'getPetById']);
+      expect(first.structuredContent.total).toBe(7);
+      const second = await callTool(mcp, 'search_operations', { limit: 3, cursor: first.structuredContent.nextCursor });
+      expect(operationIds(second)).toEqual(['getOwner', 'getCurrentOwner', 'getCategories']);
+      const third = await callTool(mcp, 'search_operations', { limit: 3, cursor: second.structuredContent.nextCursor });
+      expect(operationIds(third)).toEqual(['getBig']);
+      expect(third.structuredContent.nextCursor).toBeUndefined();
+    });
+
+    test('reports invalid arguments as tool errors', async () => {
+      const { mcp } = await setup();
+      expect(errorText(await callTool(mcp, 'search_operations', { query: 1 }))).toContain('"query" must be a string');
+      expect(errorText(await callTool(mcp, 'search_operations', { access: 'admin' }))).toContain('"access" must be');
+      expect(errorText(await callTool(mcp, 'search_operations', { limit: 0 }))).toContain('"limit" must be');
+      expect(errorText(await callTool(mcp, 'search_operations', { cursor: 'nope' }))).toContain('Unknown "cursor"');
+      const res = await rpc(mcp, 'tools/call', { name: 'search_operations', arguments: [] });
+      expect(errorText(res.body.result)).toContain('must be an object');
+    });
+  });
+
+  describe('describe_operation', () => {
+    test.each([true, false])(
+      'returns the contract of an operation, with shared schemas under $defs (quick: %s)',
+      async (quick) => {
+        const { mcp } = await setup({ access: 'read-write' }, createDefinition(), quick);
+        const result = await callTool(mcp, 'describe_operation', { operationId: 'createPet' });
+        expect(result.structuredContent).toEqual({
+          operationId: 'createPet',
+          method: 'POST',
+          path: '/pets',
+          summary: 'Create a pet',
+          access: 'write',
+          tags: ['pets'],
+          destructive: false,
+          idempotent: false,
+          callWith: 'call_write_operation',
+          security: ['jwt'],
+          contentType: 'application/json',
+          arguments: {
+            type: 'object',
+            properties: { body: { $ref: '#/$defs/NewPet' } },
+            required: ['body'],
+            additionalProperties: false,
+          },
+          example: { body: { name: 'Garfield', type: 'cat' } },
+          responses: {
+            201: { description: 'Created', contentType: 'application/json', schema: { $ref: '#/$defs/Pet' } },
+            401: { description: 'Unauthorized' },
+          },
+          $defs: {
+            NewPet: createDefinition().components.schemas.NewPet,
+            Pet: createDefinition().components.schemas.Pet,
+          },
+        });
+      },
+    );
+
+    test('groups parameters by location, and leaves out headers that carry credentials', async () => {
+      const { mcp } = await setup();
+      const result = await callTool(mcp, 'describe_operation', { operationId: 'getPets' });
+      expect(result.structuredContent.arguments).toEqual({
+        type: 'object',
+        properties: {
+          query: {
+            type: 'object',
+            properties: {
+              limit: { description: 'How many pets to return', type: 'integer', minimum: 1 },
+              tags: { type: 'array', items: { type: 'string' } },
+            },
+            additionalProperties: false,
+          },
+          headers: {
+            type: 'object',
+            properties: { 'x-request-id': { type: 'string' } },
+            additionalProperties: false,
+          },
+        },
+        additionalProperties: false,
+      });
+      expect(result.structuredContent).toMatchObject({
+        access: 'read',
+        idempotent: true,
+        callWith: 'call_read_operation',
+      });
+      expect(result.structuredContent.destructive).toBeUndefined();
+    });
+
+    test('requires path parameters, including the ones of the path item', async () => {
+      const { mcp } = await setup({ access: 'read-write' });
+      const result = await callTool(mcp, 'describe_operation', { operationId: 'replacePet' });
+      expect(result.structuredContent.arguments).toMatchObject({
+        properties: {
+          params: { type: 'object', properties: { id: { type: 'integer' } }, required: ['id'] },
+          body: { $ref: '#/$defs/NewPet' },
+        },
+        required: ['params', 'body'],
+      });
+      expect(result.structuredContent).toMatchObject({ access: 'write', destructive: true, idempotent: true });
+    });
+
+    test.each([true, false])('keeps recursive schemas finite (quick: %s)', async (quick) => {
+      const definition = createDefinition();
+      const { mcp } = await setup({}, definition, quick);
+      const result = await callTool(mcp, 'describe_operation', { operationId: 'getCategories' });
+      expect(result.structuredContent.responses[200].schema).toEqual({
+        type: 'array',
+        items: { $ref: '#/$defs/Category' },
+      });
+      expect(result.structuredContent.$defs).toEqual({
+        Category: {
+          type: 'object',
+          properties: { name: { type: 'string' }, children: { type: 'array', items: { $ref: '#/$defs/Category' } } },
+        },
+      });
+    });
+
+    test('keeps recursive schemas that are not named components finite', async () => {
+      const definition = createDefinition();
+      const tree = '#/paths/~1tree/get/responses/200/content/application~1json/schema';
+      definition.paths['/tree'] = {
+        get: {
+          operationId: 'getTree',
+          responses: {
+            200: {
+              description: 'Tree',
+              ...json({ type: 'object', properties: { children: { type: 'array', items: { $ref: tree } } } }),
+            },
+          },
+        },
+      };
+      const { mcp } = await setup({}, definition, false);
+      const result = await callTool(mcp, 'describe_operation', { operationId: 'getTree' });
+      const node = { type: 'object', properties: { children: { type: 'array', items: { $ref: '#/$defs/Schema1' } } } };
+      expect(result.structuredContent.responses[200].schema).toEqual(node);
+      expect(result.structuredContent.$defs).toEqual({ Schema1: node });
+    });
+
+    test('turns nullable into a type in OpenAPI 3.0 definitions', async () => {
+      const definition = createDefinition();
+      definition.openapi = '3.0.3';
+      definition.components.schemas.Pet.properties.name = { type: 'string', nullable: true };
+      const { mcp } = await setup({}, definition);
+      const result = await callTool(mcp, 'describe_operation', { operationId: 'getPetById' });
+      expect(result.structuredContent.$defs.Pet.properties.name).toEqual({ type: ['string', 'null'] });
+    });
+
+    test('names the single call tool with split: false', async () => {
+      const { mcp } = await setup({ access: 'read-write', split: false });
+      const result = await callTool(mcp, 'describe_operation', { operationId: 'createPet' });
+      expect(result.structuredContent.callWith).toBe('call_operation');
+    });
+
+    test('suggests the closest operationId', async () => {
+      const { mcp } = await setup();
+      expect(errorText(await callTool(mcp, 'describe_operation', { operationId: 'getPetByID' }))).toBe(
+        'Unknown operation getPetByID. Did you mean getPetById?',
+      );
+      expect(errorText(await callTool(mcp, 'describe_operation', { operationId: 'somethingElseEntirely' }))).toBe(
+        'Unknown operation somethingElseEntirely. Find operations with search_operations.',
+      );
+      expect(errorText(await callTool(mcp, 'describe_operation', {}))).toContain('"operationId" is required');
+      // long names are not compared, and not echoed in full
+      const long = errorText(await callTool(mcp, 'describe_operation', { operationId: 'x'.repeat(100000) }));
+      expect(long.length).toBeLessThan(250);
+    });
+
+    test('does not describe writes on a server that exposes reads only', async () => {
+      const { mcp } = await setup();
+      expect(errorText(await callTool(mcp, 'describe_operation', { operationId: 'createPet' }))).toBe(
+        'createPet is a write operation. This server exposes reads only.',
+      );
+    });
+
+    test('treats access: none operations as if they did not exist', async () => {
+      const { mcp } = await setup({ access: 'read-write' });
+      expect(errorText(await callTool(mcp, 'describe_operation', { operationId: 'reindex' }))).toBe(
+        'Unknown operation reindex. Find operations with search_operations.',
+      );
+    });
+  });
+
+  describe('calling operations', () => {
+    test('sends the call into the app and returns the response', async () => {
+      const { mcp, seen } = await setup();
+      const result = await callTool(mcp, 'call_read_operation', { operationId: 'getPetById', params: { id: 1 } });
+      expect(result.isError).toBeUndefined();
+      expect(result.structuredContent).toEqual({
+        status: 200,
+        headers: { 'content-type': 'application/json; charset=utf-8', etag: expect.any(String) },
+        body: { id: 1, name: 'Garfield', type: 'cat' },
+      });
+      expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
+      expect(seen.map((request) => request.operationId)).toEqual(['getPetById']);
+    });
+
+    test('serializes query and header parameters the way the definition says', async () => {
+      const { mcp, seen } = await setup();
+      const result = await callTool(mcp, 'call_read_operation', {
+        operationId: 'getPets',
+        query: { limit: 5, tags: ['a', 'b'] },
+        headers: { 'X-Request-Id': 'abc' },
+      });
+      expect(result.structuredContent.status).toBe(200);
+      expect(seen[0].headers['x-request-id']).toBe('abc');
+    });
+
+    test('returns error responses of the API as tool errors, with the response', async () => {
+      const { mcp } = await setup();
+      const result = await callTool(mcp, 'call_read_operation', { operationId: 'getPetById', params: { id: 2 } });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({ status: 404, body: { message: 'no such pet' } });
+    });
+
+    test('calls writes through the write tool', async () => {
+      const { mcp } = await setup({ access: 'read-write' });
+      const created = await callTool(
+        mcp,
+        'call_write_operation',
+        { operationId: 'createPet', body: { name: 'Odie', type: 'dog' } },
+        { authorization: 'Bearer good-token' },
+      );
+      expect(created.structuredContent).toMatchObject({ status: 201, body: { id: 2, name: 'Odie', type: 'dog' } });
+
+      const deleted = await callTool(mcp, 'call_write_operation', { operationId: 'deletePetById', params: { id: 1 } });
+      expect(deleted.structuredContent).toEqual({ status: 204, headers: {} });
+    });
+
+    test('calls a POST marked as a read through the read tool', async () => {
+      const { mcp } = await setup();
+      const result = await callTool(mcp, 'call_read_operation', {
+        operationId: 'searchPets',
+        body: { name: 'Garfield' },
+      });
+      expect(result.structuredContent).toMatchObject({ status: 200, body: [{ id: 1 }] });
+    });
+
+    test('the read tool never calls a write', async () => {
+      const { mcp, seen } = await setup({ access: 'read-write' });
+      const result = await callTool(mcp, 'call_read_operation', {
+        operationId: 'createPet',
+        body: { name: 'Odie', type: 'dog' },
+      });
+      expect(errorText(result)).toBe('createPet is a write operation. Use call_write_operation.');
+      const read = await callTool(mcp, 'call_write_operation', { operationId: 'getPets' });
+      expect(errorText(read)).toBe('getPets is a read operation. Use call_read_operation.');
+      expect(seen).toEqual([]);
+    });
+
+    test('writes are not callable on a server that exposes reads only', async () => {
+      const { mcp, seen } = await setup();
+      const result = await callTool(mcp, 'call_read_operation', { operationId: 'deletePetById', params: { id: 1 } });
+      expect(errorText(result)).toBe('deletePetById is a write operation. This server exposes reads only.');
+      const single = await setup({ split: false });
+      const viaSingle = await callTool(single.mcp, 'call_operation', {
+        operationId: 'deletePetById',
+        params: { id: 1 },
+      });
+      expect(errorText(viaSingle)).toBe('deletePetById is a write operation. This server exposes reads only.');
+      expect(seen).toEqual([]);
+      expect(single.seen).toEqual([]);
+    });
+
+    test('one call tool calls reads and writes with split: false', async () => {
+      const { mcp } = await setup({ access: 'read-write', split: false });
+      expect((await callTool(mcp, 'call_operation', { operationId: 'getPets' })).structuredContent.status).toBe(200);
+      const replaced = await callTool(mcp, 'call_operation', {
+        operationId: 'replacePet',
+        params: { id: 7 },
+        body: { name: 'Nermal', type: 'cat' },
+      });
+      expect(replaced.structuredContent.body).toEqual({ id: 7, name: 'Nermal', type: 'cat' });
+    });
+
+    test('access: none operations are not callable', async () => {
+      const { mcp, seen } = await setup({ access: 'read-write' });
+      const result = await callTool(mcp, 'call_write_operation', { operationId: 'reindex' });
+      expect(errorText(result)).toContain('Unknown operation reindex');
+      expect(seen).toEqual([]);
+    });
+
+    test('never dispatches arguments that fail validation', async () => {
+      const { mcp, seen } = await setup({ access: 'read-write' });
+      const invalid = async (body: unknown) =>
+        errorText(await callTool(mcp, 'call_write_operation', { operationId: 'createPet', body }));
+      const text = await invalid({ name: 5, type: 'cat' });
+      expect(text).toBe(
+        'The arguments for createPet are not valid:\n- body.name: must be string\n' +
+          'Use describe_operation to see what createPet takes.',
+      );
+      expect(await invalid({ name: 'Odie' })).toContain("- body.type: must have required property 'type'");
+      expect(await invalid({ name: 'Odie', type: 'dog', extra: true })).toContain(
+        '- body.extra: must NOT have additional properties',
+      );
+      expect(await invalid(undefined)).toContain('- body: must have required property');
+
+      const query = await callTool(mcp, 'call_read_operation', { operationId: 'getPets', query: { limit: 0 } });
+      expect(errorText(query)).toContain('- query.limit: must be >= 1');
+      const param = await callTool(mcp, 'call_read_operation', { operationId: 'getPetById', params: { id: 'abc' } });
+      expect(errorText(param)).toContain('- params.id: must be integer');
+      expect(seen).toEqual([]);
+    });
+
+    test('explains arguments in the wrong place', async () => {
+      const { mcp, seen } = await setup({ access: 'read-write' });
+      const flat = await callTool(mcp, 'call_read_operation', { operationId: 'getPetById', id: 1 });
+      expect(errorText(flat)).toContain('Unknown argument "id". Arguments are grouped by where they go in the request');
+      const missing = await callTool(mcp, 'call_read_operation', { operationId: 'getPetById' });
+      expect(errorText(missing)).toContain('Missing path parameter "id" for getPetById');
+      const unknown = await callTool(mcp, 'call_read_operation', { operationId: 'getPets', params: { id: 1 } });
+      expect(errorText(unknown)).toContain('Unknown path parameter "id" for getPets');
+      const shape = await callTool(mcp, 'call_read_operation', { operationId: 'getPets', query: 'limit=1' });
+      expect(errorText(shape)).toBe('"query" must be an object.');
+      const body = await callTool(mcp, 'call_read_operation', { operationId: 'getPets', body: {} });
+      expect(errorText(body)).toBe('getPets takes no body.');
+      expect(seen).toEqual([]);
+    });
+
+    test('a path parameter cannot reach another operation', async () => {
+      const { mcp, seen } = await setup();
+      // /owners/me is its own operation: the name "me" can't be used to reach it through getOwner
+      const result = await callTool(mcp, 'call_read_operation', { operationId: 'getOwner', params: { name: 'me' } });
+      expect(errorText(result)).toContain("getOwner can't be reached with these arguments");
+      const traversal = await callTool(
+        mcp,
+        'call_read_operation',
+        { operationId: 'getOwner', params: { name: '../internal/reindex' } },
+        { authorization: 'Bearer good-token' },
+      );
+      expect(traversal.structuredContent).toMatchObject({ status: 200, body: { name: '../internal/reindex' } });
+      expect(seen.map((request) => request.operationId)).toEqual(['getOwner']);
+    });
+
+    test('truncates large responses', async () => {
+      const { mcp } = await setup({ maxResponseBytes: 100 });
+      const result = await callTool(mcp, 'call_read_operation', { operationId: 'getBig' });
+      expect(result.structuredContent).toMatchObject({
+        status: 200,
+        truncated: true,
+        bytes: 5000,
+        body: 'x'.repeat(100),
+      });
+      expect(result.structuredContent.note).toContain('Only the first 100 are included');
+    });
+
+    test('reports an app that fails as a tool error, without details', async () => {
+      const api = new OpenAPIBackend({ definition: createDefinition() });
+      await api.init();
+      const mcp = createMcpServer(api, {
+        app: {
+          send: () => {
+            throw new Error('database password is hunter2');
+          },
+        },
+      });
+      const result = await callTool(mcp, 'call_read_operation', { operationId: 'getPets' });
+      expect(errorText(result)).toBe('The API failed to handle the request to getPets.');
+    });
+
+    test('leaves out binary response bodies', async () => {
+      const api = new OpenAPIBackend({ definition: createDefinition() });
+      await api.init();
+      const mcp = createMcpServer(api, {
+        app: { send: () => ({ status: 200, headers: { 'content-type': 'image/png' }, body: Buffer.from([1, 2, 3]) }) },
+      });
+      const result = await callTool(mcp, 'call_read_operation', { operationId: 'getPets' });
+      expect(result.structuredContent).toEqual({
+        status: 200,
+        headers: { 'content-type': 'image/png' },
+        body: null,
+        bytes: 3,
+        note: 'The response body is binary and was left out.',
+      });
+    });
+  });
+
+  describe('credentials', () => {
+    test('forwards the credentials of the caller, so security handlers decide', async () => {
+      const { mcp, seen } = await setup();
+      const args = { operationId: 'getOwner', params: { name: 'jon' } };
+      const allowed = await callTool(mcp, 'call_read_operation', args, { Authorization: 'Bearer good-token' });
+      expect(allowed.structuredContent).toMatchObject({ status: 200, body: { name: 'jon', user: 'jon' } });
+
+      const denied = await callTool(mcp, 'call_read_operation', args, { authorization: 'Bearer bad-token' });
+      expect(denied.isError).toBe(true);
+      expect(denied.structuredContent).toMatchObject({ status: 401, body: { message: 'unauthorized' } });
+
+      const anonymous = await callTool(mcp, 'call_read_operation', args);
+      expect(anonymous.structuredContent.status).toBe(401);
+      expect(seen[2].headers['authorization']).toBeUndefined();
+    });
+
+    test('derives the forwarded headers from the security schemes', async () => {
+      const { mcp, seen } = await setup();
+      await callTool(
+        mcp,
+        'call_read_operation',
+        { operationId: 'getPets' },
+        {
+          authorization: 'Bearer good-token',
+          'x-api-key': 'key-1',
+          'x-other': 'not forwarded',
+          cookie: 'session=1',
+        },
+      );
+      expect(seen[0].headers).toMatchObject({ authorization: 'Bearer good-token', 'x-api-key': 'key-1' });
+      expect(seen[0].headers['x-other']).toBeUndefined();
+      expect(seen[0].headers['cookie']).toBeUndefined();
+    });
+
+    test('forwards the headers in forwardHeaders instead', async () => {
+      const { mcp, seen } = await setup({ forwardHeaders: ['X-Tenant'] });
+      await callTool(
+        mcp,
+        'call_read_operation',
+        { operationId: 'getPets' },
+        {
+          authorization: 'Bearer good-token',
+          'x-tenant': 'acme',
+        },
+      );
+      expect(seen[0].headers['x-tenant']).toBe('acme');
+      expect(seen[0].headers['authorization']).toBeUndefined();
+    });
+
+    test('a tool call cannot set a header that carries credentials', async () => {
+      const { mcp, seen } = await setup();
+      for (const name of ['Authorization', 'x-api-key', 'cookie', 'host', 'x-forwarded-for']) {
+        const result = await callTool(mcp, 'call_read_operation', {
+          operationId: 'getPets',
+          headers: { [name]: 'stolen' },
+        });
+        expect(errorText(result)).toBe(
+          `Unknown header "${name}" for getPets. Its header parameters are: x-request-id.`,
+        );
+      }
+      const none = await callTool(mcp, 'call_read_operation', {
+        operationId: 'getPetById',
+        params: { id: 1 },
+        headers: { a: 'b' },
+      });
+      expect(errorText(none)).toBe('Unknown header "a" for getPetById. It has no header parameters.');
+      expect(seen).toEqual([]);
+    });
+
+    test('only passes on response headers that are documented or harmless', async () => {
+      const { mcp } = await setup();
+      const result = await callTool(mcp, 'call_read_operation', { operationId: 'getPets' });
+      expect(Object.keys(result.structuredContent.headers).sort()).toEqual(['content-type', 'etag', 'x-total-count']);
+      expect(result.content[0].text).not.toContain('secret');
+    });
+  });
+
+  describe('classification', () => {
+    const accessOf = async (mcp: McpServer) => {
+      const result = await callTool(mcp, 'search_operations', { limit: 50 });
+      return Object.fromEntries(
+        result.structuredContent.operations.map((operation: any) => [operation.operationId, operation.access]),
+      );
+    };
+
+    test('follows the HTTP method, unless x-mcp says otherwise', async () => {
+      const { mcp } = await setup({ access: 'read-write' });
+      expect(await accessOf(mcp)).toEqual({
+        getPets: 'read',
+        createPet: 'write',
+        searchPets: 'read',
+        getPetById: 'read',
+        replacePet: 'write',
+        deletePetById: 'write',
+        getOwner: 'read',
+        getCurrentOwner: 'read',
+        getCategories: 'read',
+        getBig: 'read',
+      });
+    });
+
+    test('the most specific x-mcp extension wins', async () => {
+      const definition = createDefinition();
+      // an allowlist: nothing is exposed until it opts in
+      definition['x-mcp'] = { access: 'none' };
+      definition.paths['/pets']['x-mcp'] = { access: 'read' };
+      definition.paths['/pets'].post['x-mcp'] = { access: 'write', destructive: true, idempotent: true };
+      definition.paths['/owners/me'].get['x-mcp'] = { access: 'write' };
+      const { mcp } = await setup({ access: 'read-write' }, definition);
+      expect(await accessOf(mcp)).toEqual({
+        getPets: 'read',
+        createPet: 'write',
+        searchPets: 'read',
+        getCurrentOwner: 'write',
+      });
+      const created = await callTool(mcp, 'describe_operation', { operationId: 'createPet' });
+      expect(created.structuredContent).toMatchObject({ destructive: true, idempotent: true });
+      // a GET that changes state is not assumed to be idempotent
+      const owner = await callTool(mcp, 'describe_operation', { operationId: 'getCurrentOwner' });
+      expect(owner.structuredContent).toMatchObject({ access: 'write', destructive: false, idempotent: false });
+    });
+
+    test('ignores x-mcp values it does not understand', async () => {
+      const definition = createDefinition();
+      definition.paths['/pets'].get['x-mcp'] = { access: 'admin', idempotent: 'yes' };
+      definition.paths['/pets'].post['x-mcp'] = 'read';
+      const { mcp } = await setup({ access: 'read-write' }, definition);
+      expect(await accessOf(mcp)).toMatchObject({ getPets: 'read', createPet: 'write' });
+    });
+
+    test('the classify option overrides the definition', async () => {
+      const { mcp, seen } = await setup({
+        access: 'read-write',
+        classify: (operation) => {
+          if (operation.operationId === 'searchPets') return 'write';
+          if (operation.operationId === 'getBig') return 'none';
+          if (operation.operationId === 'createPet') return 'read';
+          return undefined;
+        },
+      });
+      const access = await accessOf(mcp);
+      expect(access).toMatchObject({ searchPets: 'write', createPet: 'read', getPets: 'read' });
+      expect(access.getBig).toBeUndefined();
+      const result = await callTool(mcp, 'call_read_operation', { operationId: 'searchPets', body: {} });
+      expect(errorText(result)).toBe('searchPets is a write operation. Use call_write_operation.');
+      expect(seen).toEqual([]);
+    });
+  });
+
+  describe('oauth', () => {
+    const oauth = {
+      resource: 'https://api.example.com/mcp',
+      authorizationServers: ['https://auth.example.com'],
+      scopesSupported: ['pets:read', 'pets:write'],
+    };
+    const challenge =
+      'Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/mcp", scope="pets:read pets:write"';
+
+    test('exposes the protected resource metadata', async () => {
+      const { mcp } = await setup({ oauth });
+      expect(mcp.protectedResourceMetadataPath).toBe('/.well-known/oauth-protected-resource/mcp');
+      expect(mcp.protectedResourceMetadata).toEqual({
+        resource: 'https://api.example.com/mcp',
+        authorization_servers: ['https://auth.example.com'],
+        scopes_supported: ['pets:read', 'pets:write'],
+        bearer_methods_supported: ['header'],
+      });
+      const res = await mcp.handleRequest({
+        method: 'GET',
+        headers: {},
+        path: '/.well-known/oauth-protected-resource/mcp?x=1',
+      });
+      expect(res).toMatchObject({ status: 200, body: mcp.protectedResourceMetadata });
+      expect((await mcp.handleRequest({ method: 'GET', headers: {}, path: '/mcp' })).status).toBe(405);
+
+      const without = await setup();
+      expect(without.mcp.protectedResourceMetadata).toBeUndefined();
+      expect(without.mcp.protectedResourceMetadataPath).toBeUndefined();
+    });
+
+    test('challenges requests without a token', async () => {
+      const { mcp } = await setup({ oauth });
+      const res = await rpc(mcp, 'tools/list');
+      expect(res.status).toBe(401);
+      expect(res.headers['www-authenticate']).toBe(challenge);
+    });
+
+    test('challenges when the API answers a call with 401', async () => {
+      const { mcp } = await setup({ oauth });
+      const call = { name: 'call_read_operation', arguments: { operationId: 'getOwner', params: { name: 'jon' } } };
+      const expired = await rpc(mcp, 'tools/call', call, { authorization: 'Bearer expired-token' });
+      expect(expired.status).toBe(401);
+      expect(expired.headers['www-authenticate']).toBe(challenge);
+
+      const valid = await rpc(mcp, 'tools/call', call, { authorization: 'Bearer good-token' });
+      expect(valid.status).toBe(200);
+      expect(valid.body.result.structuredContent.body).toEqual({ name: 'jon', user: 'jon' });
+    });
+  });
+
+  describe('mounting', () => {
+    const post = async (url: string, body: unknown, headers: { [name: string]: string } = {}) => {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...headers },
+        body: typeof body === 'string' ? body : JSON.stringify(body),
+      });
+      return {
+        status: res.status,
+        headers: res.headers,
+        body: res.status === 202 ? undefined : ((await res.json()) as any),
+      };
+    };
+    const call = {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'call_read_operation', arguments: { operationId: 'getPetById', params: { id: 1 } } },
+    };
+
+    const listen = (listener: http.RequestListener) =>
+      new Promise<{ url: string; close: () => Promise<void> }>((resolve) => {
+        const server = http.createServer(listener);
+        server.listen(0, '127.0.0.1', () =>
+          resolve({
+            url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+            close: () => new Promise((done) => server.close(() => done())),
+          }),
+        );
+      });
+
+    test('node: as Express middleware, after a body parser', async () => {
+      const { app } = await setup();
+      const server = await listen(app);
+      try {
+        const res = await post(`${server.url}/mcp`, call);
+        expect(res.status).toBe(200);
+        expect(res.headers.get('content-type')).toBe('application/json');
+        expect(res.body.result.structuredContent.body).toEqual({ id: 1, name: 'Garfield', type: 'cat' });
+        expect((await post(`${server.url}/mcp`, { jsonrpc: '2.0', method: 'notifications/initialized' })).status).toBe(
+          202,
+        );
+        expect((await fetch(`${server.url}/mcp`)).status).toBe(405);
+        // the API itself is still served
+        expect(await (await fetch(`${server.url}/pets/1`)).json()).toEqual({ id: 1, name: 'Garfield', type: 'cat' });
+      } finally {
+        await server.close();
+      }
+    });
+
+    test('node: as a plain request listener, reading the body itself', async () => {
+      const { mcp } = await setup();
+      const server = await listen(mcp.node);
+      try {
+        const res = await post(server.url, call);
+        expect(res.body.result.structuredContent.status).toBe(200);
+        const invalid = await post(server.url, 'not json');
+        expect(invalid.status).toBe(400);
+        expect(invalid.body.error.code).toBe(-32700);
+        const large = await post(server.url, JSON.stringify({ padding: 'x'.repeat(5 * 1024 * 1024) }));
+        expect(large.status).toBe(413);
+      } finally {
+        await server.close();
+      }
+    });
+
+    test('node: serves the protected resource metadata', async () => {
+      const { mcp } = await setup({
+        oauth: { resource: 'https://api.example.com/mcp', authorizationServers: ['https://auth.example.com'] },
+      });
+      const app = express();
+      app.get(mcp.protectedResourceMetadataPath as string, mcp.node);
+      const server = await listen(app);
+      try {
+        const res = await fetch(`${server.url}/.well-known/oauth-protected-resource/mcp`);
+        expect(await res.json()).toEqual(mcp.protectedResourceMetadata);
+      } finally {
+        await server.close();
+      }
+    });
+
+    test('fetch: handles fetch requests', async () => {
+      const { mcp } = await setup();
+      const res = await mcp.fetch(
+        new Request('https://api.example.com/mcp', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(call),
+        }),
+      );
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toBe('application/json');
+      expect(((await res.json()) as any).result.structuredContent.body).toEqual({
+        id: 1,
+        name: 'Garfield',
+        type: 'cat',
+      });
+
+      const notification = await mcp.fetch(
+        new Request('https://api.example.com/mcp', {
+          method: 'POST',
+          body: JSON.stringify({ jsonrpc: '2.0', method: 'x' }),
+        }),
+      );
+      expect(notification.status).toBe(202);
+      expect(await notification.text()).toBe('');
+      expect((await mcp.fetch(new Request('https://api.example.com/mcp'))).status).toBe(405);
+    });
+
+    test('handleRequest: in a Fastify route, calling the Fastify app', async () => {
+      const api = new OpenAPIBackend({ definition: createDefinition(), strict: true });
+      api.register({
+        getPetById: (c: Context, _req: any, reply: any) => reply.code(200).send({ id: Number(c.request.params.id) }),
+        notFound: (_c: Context, _req: any, reply: any) => reply.code(404).send({ message: 'not found' }),
+      });
+      await api.init();
+      const fastify = Fastify();
+      const mcp = createMcpServer(api, { app: fastify });
+      fastify.post('/mcp', async (req, reply) => {
+        const res = await mcp.handleRequest({ method: req.method, headers: req.headers, body: req.body });
+        return reply.code(res.status).headers(res.headers).send(res.body);
+      });
+      fastify.route({
+        method: ['GET', 'POST', 'PUT', 'DELETE'],
+        url: '/*',
+        handler: (req, reply) =>
+          api.handleRequest(
+            { method: req.method, path: req.url, body: req.body, headers: req.headers as any },
+            req,
+            reply,
+          ),
+      });
+      const res = await fastify.inject({ method: 'POST', url: '/mcp', payload: call });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().result.structuredContent).toMatchObject({ status: 200, body: { id: 1 } });
+      await fastify.close();
+    });
+
+    test('lambda: handles API Gateway events, and calls the Lambda handler of the API', async () => {
+      const api = new OpenAPIBackend({ definition: createDefinition(), strict: true });
+      api.register({
+        getPetById: (c: Context) => ({ statusCode: 200, body: JSON.stringify({ id: Number(c.request.params.id) }) }),
+        getOwner: (c: Context) => ({ statusCode: 200, body: JSON.stringify({ user: c.security.jwt.user }) }),
+        notFound: () => ({ statusCode: 404, body: JSON.stringify({ message: 'not found' }) }),
+        unauthorizedHandler: () => ({ statusCode: 401, body: JSON.stringify({ message: 'unauthorized' }) }),
+      });
+      api.registerSecurityHandler('jwt', (c: Context) =>
+        c.request.headers['authorization'] === 'Bearer good-token' ? { user: 'jon' } : false,
+      );
+      await api.init();
+      const apiHandler = async (event: any) =>
+        api.handleRequest({ method: event.httpMethod, path: event.path, body: event.body, headers: event.headers });
+      const mcp = createMcpServer(api, { app: lambda(apiHandler) });
+      const handler = async (event: any) => (event.path === '/mcp' ? mcp.lambda(event) : apiHandler(event));
+
+      const res = await handler({ httpMethod: 'POST', path: '/mcp', headers: {}, body: JSON.stringify(call) });
+      expect(res.statusCode).toBe(200);
+      expect(res.headers['content-type']).toBe('application/json');
+      expect(JSON.parse(res.body).result.structuredContent).toMatchObject({ status: 200, body: { id: 1 } });
+
+      // payload format 2.0, with a base64 body
+      const owner = {
+        ...call,
+        params: { name: 'call_read_operation', arguments: { operationId: 'getOwner', params: { name: 'jon' } } },
+      };
+      const v2 = await mcp.lambda({
+        version: '2.0',
+        rawPath: '/mcp',
+        requestContext: { http: { method: 'POST' } },
+        headers: { authorization: 'Bearer good-token' },
+        body: Buffer.from(JSON.stringify(owner)).toString('base64'),
+        isBase64Encoded: true,
+      });
+      expect(JSON.parse(v2.body).result.structuredContent.body).toEqual({ user: 'jon' });
+
+      const notification = await mcp.lambda({
+        httpMethod: 'POST',
+        path: '/mcp',
+        headers: {},
+        body: '{"jsonrpc":"2.0","method":"x"}',
+      });
+      expect(notification).toEqual({ statusCode: 202, headers: {}, body: '' });
+    });
+
+    test('transformResponse: without an app', async () => {
+      const api = new OpenAPIBackend({ definition: createDefinition(), strict: true });
+      api.register({ getPetById: (c: Context) => ({ status: 200, body: { id: Number(c.request.params.id) } }) });
+      await api.init();
+      const mcp = createMcpServer(api, {
+        transformResponse: (result) => ({
+          status: result.status,
+          headers: { 'content-type': 'application/json' },
+          body: result.body,
+        }),
+      });
+      const result = await callTool(mcp, 'call_read_operation', { operationId: 'getPetById', params: { id: 3 } });
+      expect(result.structuredContent).toMatchObject({ status: 200, body: { id: 3 } });
+    });
+
+    test('basePath: when the app serves the API under another path', async () => {
+      const api = new OpenAPIBackend({ definition: createDefinition(), strict: true });
+      api.register({
+        getPetById: (c: Context, _req: any, res: express.Response) => res.json({ id: Number(c.request.params.id) }),
+      });
+      await api.init();
+      const app = express();
+      app.use('/api/v1', (req, res) =>
+        api.handleRequest({ method: req.method, path: req.path, headers: req.headers as any }, req, res),
+      );
+      const mcp = createMcpServer(api, { app, basePath: '/api/v1' });
+      const result = await callTool(mcp, 'call_read_operation', { operationId: 'getPetById', params: { id: 4 } });
+      expect(result.structuredContent).toMatchObject({ status: 200, body: { id: 4 } });
+    });
+  });
+
+  describe('with the official MCP client', () => {
+    const connect = async (
+      options: McpServerOptions,
+      clientOptions: any,
+      requestHeaders: { [name: string]: string } = {},
+    ) => {
+      const { app } = await setup(options);
+      const server = http.createServer(app);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const url = new URL(`http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`);
+      // the official client is an ES module
+      const { Client, StreamableHTTPClientTransport } = await import('@modelcontextprotocol/client');
+      const client = new Client({ name: 'test-client', version: '1.0.0' }, clientOptions);
+      await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: requestHeaders } }));
+      return {
+        client,
+        close: async () => {
+          await client.close();
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        },
+      };
+    };
+
+    const modes: [string, any][] = [
+      ['a stateless client (2026-07-28)', { versionNegotiation: { mode: { pin: '2026-07-28' } } }],
+      ['a client that probes for the revision', { versionNegotiation: { mode: 'auto' } }],
+      ['a client that starts with initialize', {}],
+    ];
+
+    test.each(modes)('%s searches, describes and calls', async (_name, clientOptions) => {
+      const { client, close } = await connect({ access: 'read-write' }, clientOptions, {
+        authorization: 'Bearer good-token',
+      });
+      try {
+        expect(client.getServerVersion()).toMatchObject({ name: 'Pet Store', version: '1.2.3' });
+        expect(client.getServerCapabilities()).toMatchObject({ tools: {} });
+
+        const { tools } = await client.listTools();
+        expect(tools.map((tool) => tool.name)).toEqual([
+          'search_operations',
+          'describe_operation',
+          'call_read_operation',
+          'call_write_operation',
+        ]);
+
+        const search: any = await client.callTool({ name: 'search_operations', arguments: { query: 'owner' } });
+        expect(search.structuredContent.operations[0].operationId).toBe('getOwner');
+
+        const describe: any = await client.callTool({
+          name: 'describe_operation',
+          arguments: { operationId: 'getOwner' },
+        });
+        expect(describe.structuredContent.callWith).toBe('call_read_operation');
+
+        const read: any = await client.callTool({
+          name: 'call_read_operation',
+          arguments: { operationId: 'getOwner', params: { name: 'jon' } },
+        });
+        expect(read.structuredContent).toMatchObject({ status: 200, body: { name: 'jon', user: 'jon' } });
+
+        const write: any = await client.callTool({
+          name: 'call_write_operation',
+          arguments: { operationId: 'createPet', body: { name: 'Odie', type: 'dog' } },
+        });
+        expect(write.structuredContent).toMatchObject({ status: 201, body: { name: 'Odie' } });
+
+        const refused: any = await client.callTool({
+          name: 'call_read_operation',
+          arguments: { operationId: 'createPet', body: { name: 'Odie', type: 'dog' } },
+        });
+        expect(refused.isError).toBe(true);
+        expect(refused.content[0].text).toBe('createPet is a write operation. Use call_write_operation.');
+
+        const notFound: any = await client.callTool({
+          name: 'call_read_operation',
+          arguments: { operationId: 'getPetById', params: { id: 99 } },
+        });
+        expect(notFound.isError).toBe(true);
+        expect(notFound.structuredContent.status).toBe(404);
+      } finally {
+        await close();
+      }
+    });
+  });
+});

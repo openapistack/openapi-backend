@@ -13,6 +13,7 @@ import * as http from 'http';
 import { randomUUID } from 'crypto';
 import type { AddressInfo } from 'net';
 import * as _ from 'lodash';
+import type { ErrorObject } from 'ajv';
 import type { OpenAPIV3, OpenAPIV3_1 } from 'openapi-types';
 import type { OpenAPIBackend } from './backend';
 import type { Operation, Request as BackendRequest } from './router';
@@ -657,6 +658,67 @@ export function distance(a: string, b: string) {
     previous = current;
   }
   return previous[b.length];
+}
+
+/*
+ * Validation issues
+ */
+
+/**
+ * A problem found by validation, with a readable location
+ */
+export interface ValidationIssue {
+  /** where the problem is, like body.name, headers.x-rate-limit or status */
+  location: string;
+  message: string;
+}
+
+/**
+ * Turns a JSON pointer into a readable location, like body.tags[0].name
+ */
+export function readableLocation(prefix: string, pointer: string, property?: string) {
+  const segments = pointer
+    .split('/')
+    .slice(1)
+    .map((segment) => segment.replace(/~1/g, '/').replace(/~0/g, '~'));
+  if (property !== undefined) {
+    segments.push(property);
+  }
+  return segments.reduce((location, segment) => {
+    if (/^\d+$/.test(segment)) return `${location}[${segment}]`;
+    if (/^[A-Za-z_$][\w$-]*$/.test(segment)) return location ? `${location}.${segment}` : segment;
+    return `${location}[${JSON.stringify(segment)}]`;
+  }, prefix);
+}
+
+export function errorMessage(error: ErrorObject) {
+  if (error.keyword === 'enum' && Array.isArray((error.params as any)?.allowedValues)) {
+    return `${error.message}: ${(error.params as any).allowedValues.join(', ')}`;
+  }
+  return error.message || error.keyword;
+}
+
+export function schemaIssue(prefix: string, error: ErrorObject): ValidationIssue {
+  const params = (error.params || {}) as any;
+  const property = error.keyword === 'required' ? params.missingProperty : undefined;
+  const extra = error.keyword === 'additionalProperties' ? params.additionalProperty : undefined;
+  return {
+    location: readableLocation(prefix, error.instancePath || '', property ?? extra),
+    message: errorMessage(error),
+  };
+}
+
+/**
+ * Request validation errors point into { path, query, header, cookie, requestBody }
+ */
+export function requestValidationIssue(error: ErrorObject): ValidationIssue {
+  const issue = schemaIssue('', error);
+  const location = issue.location
+    .replace(/^requestBody/, 'body')
+    .replace(/^path\b/, 'params')
+    .replace(/^header\b/, 'headers')
+    .replace(/^cookie\b/, 'cookies');
+  return { ...issue, location: location || 'body' };
 }
 
 /*
