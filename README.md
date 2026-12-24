@@ -30,6 +30,7 @@ or [JSON Schema definitions](https://github.com/OAI/OpenAPI-Specification/blob/m
 - [x] Built with TypeScript, types included
 - [x] Optimised runtime routing and validation. **No generated code!**
 - [x] OpenAPI 3.1 support
+- [x] Built-in [MCP server](#mcp) that lets AI agents search, describe and call your API operations
 
 ## Documentation
 
@@ -442,6 +443,66 @@ test('getPetById returns the pet', async () => {
 ```
 
 See [Testing](https://openapistack.co/docs/openapi-backend/testing) in the documentation.
+
+## MCP
+
+`createMcpServer()` from `openapi-backend/mcp` makes your API usable by AI agents over the
+[Model Context Protocol](https://modelcontextprotocol.io). It takes the same `app` you pass to `createTestClient()`,
+except a URL: tool calls stay in your process.
+
+```typescript
+import { createMcpServer } from 'openapi-backend/mcp';
+
+const mcp = createMcpServer(api, { app });
+
+app.use('/mcp', mcp.node);
+```
+
+Agents get three tools, however large the API is:
+
+- `search_operations` finds operations by keyword, tag or access
+- `describe_operation` returns the contract of one operation: parameters, body schema, responses
+- `call_read_operation` calls an operation
+
+Calls are sent into your app as HTTP requests in the same process, so they pass the same middleware, security
+handlers, validation and operation handlers as any other request. The credentials of the MCP request are forwarded
+with each call. The model never sees them and can't set them.
+
+**Only read operations are exposed by default.** Writes get a tool of their own, so MCP clients can ask for approval
+on writes and let reads through:
+
+```typescript
+const mcp = createMcpServer(api, { app, access: 'read-write' }); // adds call_write_operation
+```
+
+GET, HEAD and OPTIONS operations are reads, everything else is a write. Use the `x-mcp` extension on an operation,
+a path item or the document root to say otherwise:
+
+```yaml
+paths:
+  /pets/search:
+    post:
+      operationId: searchPets
+      x-mcp:
+        access: read # read | write | none
+```
+
+Mount it the way your framework handles requests:
+
+| You have | Mount it with |
+| --- | --- |
+| Express, Connect, plain `http` | `app.use('/mcp', mcp.node)` |
+| Hono, Bun, Deno, Workers | `app.all('/mcp', (c) => mcp.fetch(c.req.raw))` |
+| AWS Lambda | `mcp.lambda(event)`, with `app: lambda(handler)` |
+| Fastify, Koa, Hapi, anything else | `mcp.handleRequest({ method, headers, body })` returns `{ status, headers, body }` |
+
+The server is stateless and implements MCP revision 2026-07-28 over Streamable HTTP. Clients that still start with
+the `initialize` handshake work too. It adds no dependencies.
+
+`openapi-backend/mcp` is experimental: its API can change in a minor release until 6.0. Read
+[the MCP section of the threat model](docs/threat-model.md#16-what-about-the-mcp-adapter) before exposing it.
+
+See [MCP](https://openapistack.co/docs/openapi-backend/mcp) in the documentation.
 
 ## Static analysis with CodeQL
 

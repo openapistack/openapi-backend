@@ -76,6 +76,7 @@
     "qs": "^6.15.0"
   },
   "devDependencies": {
+    "@modelcontextprotocol/client": "^2.6.0",
     "@types/json-schema": "^7.0.7",
     "@types/lodash": "^4.14.122",
     "@types/node": "^22.12.0",
