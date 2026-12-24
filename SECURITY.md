@@ -23,7 +23,7 @@ If you cannot use GitHub, email **support@openapistack.co** with `SECURITY` in t
 A report I can act on quickly has:
 
 - the version you tested. Ideally the latest 5.x, since nothing else gets fixes;
-- which guarantee in the [threat model](docs/threat-model.md#7-what-does-the-library-guarantee) it breaks (P1 to P8, R1 to R3), or why you think the model is missing something;
+- which guarantee in the [threat model](docs/threat-model.md#7-what-does-the-library-guarantee) it breaks (P1 to P8, M1 to M6, R1 to R3), or why you think the model is missing something;
 - a minimal runnable proof of concept: the definition, the `OpenAPIBackend` options and the request;
 - the impact, in a few sentences; and
 - whether the issue is public or being exploited.
@@ -56,6 +56,16 @@ The full contract lives in [docs/threat-model.md](docs/threat-model.md). This is
 - **Client bytes are data (P6, P7).** They only ever get parsed and validated. Never evaluated, never used as a path, URL or regex. Malformed input becomes a validation error, never a rejected promise.
 - **No hangs, no crashes (P8).** A request that hangs the library or crashes the process is a bug. A slow one is not.
 - **Releases come from this repository (R1 to R3).** See [Verifying a release](#verifying-a-release).
+
+**The MCP adapter (`openapi-backend/mcp`, experimental)** has its own boundary, the MCP request, and its own guarantees (M1 to M6, [§16 of the threat model](docs/threat-model.md#16-what-about-the-mcp-adapter)):
+
+- A tool call only ever reaches an exposed operation of the definition, and the one it names (M1).
+- The read tool never calls a write. With `access: 'read'` nothing does (M2, M3).
+- Tool arguments can't set or read the credentials a call runs with (M4).
+- Arguments the schema rejects are never sent to your app (M5).
+- Malformed MCP requests become error responses, never a rejected promise, a hang or a crash (M6).
+
+It makes no authorisation decision: your security handlers do, with the caller's credentials. Prompt injection through data your API returns, and a wrong read/write classification in your definition, are not vulnerabilities in the adapter.
 
 **What it does NOT do:**
 

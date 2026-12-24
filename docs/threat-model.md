@@ -5,7 +5,7 @@
 | **Project** | `openapi-backend` (npm), https://github.com/openapistack/openapi-backend |
 | **Version / commit** | 5.21.2 (`796f75c`) |
 | **Date** | 2026-09-29 |
-| **Status** | **Accepted by the maintainer, 2026-09-16. Revised 2026-09-29** for the 5.21.2 advisories and a new release-integrity section (§14). What changed is in §15. Six questions are open in §13. Two of them (Q5, Q7) could change a triage outcome. |
+| **Status** | **Accepted by the maintainer, 2026-09-16. Revised 2026-09-29** for the 5.21.2 advisories and a new release-integrity section (§14). What changed is in §15. Six questions are open in §13. Two of them (Q5, Q7) could change a triage outcome. §16 (the experimental MCP adapter) was added 2026-12-24 with the adapter itself. |
 | **Version binding** | This model is versioned with the code. It lives in the repository, not in the npm tarball. A report against version N gets triaged against `docs/threat-model.md` at tag N, not at `main`. |
 | **Reporting** | Breaks a §7 or §14 property? Report it privately per [SECURITY.md](../SECURITY.md). Lands in §2 or §8? It gets closed citing this document. |
 | **Provenance legend** | *(documented)* = stated in the project's own artifacts (README, docs site, code comments, tests, commit messages, advisories, maintainer comments on issues). *(maintainer, 2026-09)* = ruled by the maintainer while reviewing this document. *(tested, 5.21.2)* = confirmed by running the code of that release. *(inferred)* = my reading of the code, not confirmed, has a matching question in §13. |
@@ -17,7 +17,7 @@ The unwritten contract between openapi-backend and whoever drops it into their A
 
 openapi-backend takes an OpenAPI 3.0/3.1 document and, for every request your framework (Express, Fastify, Koa, Hapi, Lambda, Azure Functions) hands it, does four things: routes the request to the operation the document declares, runs your security handlers and combines the results, validates the request against the JSON Schemas with Ajv, and calls your operation handler. It can also validate responses and mock responses from examples or schemas.
 
-It does not open sockets, parse HTTP or write responses. Your framework does that.
+It does not open sockets, parse HTTP or write responses. Your framework does that. One exception, in the experimental MCP adapter, is in §16c.
 
 Three readers: the integrator who wants to know which threats are theirs now (§8, §9), the triager who needs to close a report by citing a section instead of arguing (§7, §10a, §12), and anyone deciding whether to trust what `npm install` gives them (§14).
 
@@ -52,6 +52,7 @@ No "authenticated peer" role exists. The library holds no sessions and issues no
 | **F. Mocking** | `mockResponseForOperation`, `mock-json-schema` | No | In, trusted input only (§5) |
 | **G. Examples** (`examples` branch, 14 projects) | | Yes (real servers) | **Out** (§2) |
 | **H. Test fixtures, SBOM, scripts** | | | **Out** as runtime code (§2). The CI jobs that run them are family I. |
+| **J. MCP adapter** (experimental) | `createMcpServer` and what it returns (`mcp.ts`), request building and app transports (`client.ts`) | **Yes**, in one case: a loopback listener when `app` is a Node.js request listener (§16c) | **In.** Its own boundary and properties are in §16 |
 | **I. Release pipeline** | GitHub repository, Actions workflows, npm trusted publishing | **Yes.** Publishes to npm | **In** since 2026-09 (§14) *(maintainer, 2026-09)* |
 
 ## 2. What is out of scope?
@@ -99,7 +100,7 @@ The library never turns untrusted data into trusted data. `context.security.auth
 - **Clock:** not used *(maintainer, 2026-09)*.
 - **Filesystem / network:** family A only (§1), only for the definition path and the external `$ref`s it names *(maintainer, 2026-09)*.
 - **What it does NOT do to your process** *(maintainer, 2026-09)*:
-  - never opens listening sockets, spawns processes, installs signal handlers, reads env vars or touches global state (except binding three `$RefParser` methods at module load);
+  - never opens listening sockets (the MCP adapter can open one on loopback, §16c), spawns processes, installs signal handlers, reads env vars or touches global state (except binding three `$RefParser` methods at module load);
   - never touches filesystem or network at request time (except the auto-init case above);
   - writes to `console.warn` at init (non-strict mode swallows init errors this way), when you register a handler for an unknown operationId/scheme in non-strict mode, and once per instance when a non-strict request falls through a missing `unauthorizedHandler` or `validationFail`. Never writes to stdout;
   - doesn't mutate the `Request` you pass in (it spreads and clones), with default `ajvOpts` (P5). But it **does** hand out the live dereferenced definition objects via `context.operation`. A handler that mutates `c.operation` mutates the shared definition. That's misuse, not a library bug. The library won't deep-freeze or clone per request.
@@ -178,7 +179,7 @@ What it wants: reach an operation handler without satisfying its security requir
 
 ## 7. What does the library guarantee?
 
-Only properties the project has actually committed to. No inventing. Release properties R1 to R3 are in §14.
+Only properties the project has actually committed to. No inventing. Release properties R1 to R3 are in §14. The MCP adapter's properties M1 to M6 are in §16a.
 
 | # | Property (and when it holds) | What a break looks like | Severity | Provenance |
 | --- | --- | --- | --- | --- |
@@ -316,6 +317,7 @@ Feed this to your scanner as a suppression list.
 - Reference security handlers shipping in core (planned in issue #31, item 4). They'd become in-model authentication code and the first bullet of §2 stops being true.
 - A change in Ajv defaults (`strict`, `coerceTypes` on the params validator) or in `qs` parsing options.
 - Anything from the `examples` branch getting promoted into the package.
+- The MCP adapter leaving experimental, gaining a tool, a transport (SSE, stdio) or state, or changing how it reaches the app (§16).
 - A change to how releases get built or published: a new workflow or job that can publish, a second publisher, leaving trusted publishing (§14).
 - A new runtime dependency, or an existing one starting to see client data (§14 table).
 - **Every advisory.** The fix release updates the header, the §12 log and any property the report sharpened (§13 Q3).
@@ -429,10 +431,106 @@ One known quirk, so nobody raises a false alarm: the provenance of 5.21.1 names 
 | --- | --- | --- |
 | 2026-09-16 | 5.21.0 | First accepted version. |
 | 2026-09-29 | 5.21.2 | §12 log gains GHSA-m748-x4gc-4w5w and GHSA-fwvf-w25j-mj87, with severity, fix version and credit. P1 table, P2 gate, P3 no-alias rule, P5 and P7 caveats, P8 asymmetry and schema cost. `apiRoot` and template `RegExp` rows updated for 5.21.2. §6 lists adversary capabilities. False friends 8 and 9, §9 items 13 to 16, CodeQL query IDs in §10, a CWE column in §10a. New `unsupported-version` disposition. New §14 (release integrity) and this section. Q1 closed, Q2 corrected, Q5 to Q7 opened. |
+| 2026-12-24 | after 5.26.1 | New §16 for the experimental MCP adapter (`openapi-backend/mcp`): family J, the `McpRequest` boundary, properties M1 to M6, what it leaves to you. §4 notes the loopback listener. `openapi-backend/testing` shares its request building with the adapter (`client.ts`), with no change in behaviour. |
 | 2026-10-09 | after 5.21.2 | §14: `release.yml` (GitHub releases with SBOM assets, AI-drafted `CHANGELOG.md`) joins the release path, R3 covers its jobs, and a prompt injection row joins the threats. |
+
+## 16. What about the MCP adapter?
+
+`openapi-backend/mcp` (`mcp.ts`, with the request building and app transports of `client.ts`) is component family **J**. Added after 5.26.1, **experimental until 6.0**. It turns one HTTP endpoint into an MCP server with a fixed set of tools: `search_operations`, `describe_operation`, `call_read_operation` and, when enabled, `call_write_operation` (or one `call_operation` with `split: false`). Tool calls are sent into your app as HTTP requests, so every call still goes through `handleRequest` and everything §3 to §9 say about it.
+
+Provenance in this section: *(design, 2026-12)* = from the adapter's design, which the maintainer approved. *(tested, `mcp.test.ts`)* = a test in the repository exercises it. Nothing here is released yet, so nothing is tagged with a version.
+
+**Who is new?**
+
+| Role | Trust | Supplies |
+| --- | --- | --- |
+| **MCP client** | untrusted | the `McpRequest` passed to `mcp.handleRequest` / `mcp.node` / `mcp.fetch` / `mcp.lambda`: method, headers, body, path |
+| **The model** behind the client | untrusted | tool names and tool arguments. Assume it can be steered by anything it has read, API responses included |
+
+The operator still supplies the definition, the `x-mcp` extensions in it and the `createMcpServer` options. All trusted.
+
+**Where is the boundary?** The `McpRequest`. The adapter reads four things from it: the JSON-RPC body, the MCP headers (`MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`), `Origin`, and the credential headers it forwards. The request it then builds for your app is made of trusted parts (method and path template from the definition) and untrusted parts (parameter values, the body, the forwarded credentials), and it enters your app through the front door: your middleware, your security handlers, your validation.
+
+**The adapter makes no authorisation decision.** Three questions, three owners *(design, 2026-12)*:
+
+| Question | Answered by |
+| --- | --- |
+| Who may reach the MCP endpoint? | Your framework. Mount it behind whatever middleware you like. |
+| Who may call this operation? | Your security handlers, unchanged. The adapter copies the caller's credential headers onto the request it sends to your app. |
+| What may the model put in a request? | The adapter: only parameters and body fields the operation declares. |
+
+**Which headers are forwarded?** By default the ones `components.securitySchemes` names: `Authorization` for `http`, `oauth2` and `openIdConnect` schemes, and the named header (or `Cookie`) for `apiKey` schemes. `forwardHeaders` replaces that list. Nothing else from the MCP request reaches your app *(tested, `mcp.test.ts`)*. An `apiKey` scheme `in: query` has nothing to forward: MCP requests have no query string the adapter reads.
+
+### 16a. What does the adapter guarantee?
+
+A break of any of these is a vulnerability, with the same process as P1 to P8.
+
+| # | Property (and when it holds) | What a break looks like | Severity | Provenance |
+| --- | --- | --- | --- | --- |
+| **M1** | **Only defined operations.** A tool call can only produce a request for an operation in the definition that has an `operationId` and is exposed. Method and path template come from the definition. The built request is matched with the router before it is sent, and dropped if it resolves to any other operation. Path parameter values are percent-encoded into one segment. | A tool call that reaches a route of your app outside the definition, a different operation than the one named, or the MCP endpoint itself. | **Security-critical** | *(design, 2026-12; tested, `mcp.test.ts` "M1")* |
+| **M2** | **The read tool reads.** `call_read_operation` never sends an operation classified as a write, and `call_write_operation` never sends one classified as a read. Classification is: the `classify` option, then `x-mcp` on the operation, the path item, the document root, then the HTTP method (`GET`, `HEAD`, `OPTIONS` read; everything else write; `TRACE` not exposed). | A write dispatched through the read tool. | **Security-critical.** MCP clients skip approval for tools annotated read-only. | *(design, 2026-12; tested, `mcp.test.ts` "M2")* |
+| **M3** | **Off means off.** With `access: 'read'` (default) no write is sent, through any tool. An operation classified `none` can't be searched, described or called, and the answers don't tell it apart from one that doesn't exist. | A write dispatched on a read-only server. A `none` operation named in a tool result, a suggestion or an error. | **Security-critical** | *(design, 2026-12; tested, `mcp.test.ts` "M3")* |
+| **M4** | **Credentials out of reach.** Tool arguments can't set or override a forwarded credential header, or `Authorization`, `Proxy-Authorization`, `Cookie`, `Host`, `Forwarded`, `X-Real-IP` and `X-Forwarded-*` at all, whatever the definition declares. `Set-Cookie`, `WWW-Authenticate` and the forwarded credential headers are never part of a tool result. Other response headers are passed on only when they are documented for the response or on a short fixed list (`Content-Type`, `Location`, `ETag`, `Last-Modified`, `Retry-After`, `Link`). | A tool argument that changes whose credentials a call runs with. A credential, cookie or challenge in a tool result that the response *headers* carried. | **Security-critical** | *(design, 2026-12; tested, `mcp.test.ts` "M4")* |
+| **M5** | **Valid before dispatch.** Arguments that fail the operation's request schema are never sent to your app. The adapter validates on its own, so this holds in strict and non-strict mode, with or without a `validationFail` handler. Doesn't hold for an API created with `validate: false`, which has no validator. A `validate` predicate doesn't switch the adapter's check off. | An operation handler called through MCP with input the schema rejects. | **Security-critical** when reachable from tool arguments. | *(design, 2026-12; tested, `mcp.test.ts` "M5")* |
+| **M6** | **Bytes are data.** Malformed JSON-RPC, headers or tool arguments produce an error response or a tool error. `mcp.handleRequest` never rejects, and never passes on the message of an error your app threw. The adapter's own work per request is bounded: search compares at most 16 query words, name suggestions are skipped for names over 128 characters, `mcp.node` stops reading a body at 4 MiB. | Unhandled rejection, hang or crash on a crafted MCP request. Stack traces or error messages of your app in a tool result. | **Availability, request-scoped. `VALID`.** | *(design, 2026-12; tested, `mcp.test.ts` "M6")* |
+
+### 16b. What does the adapter NOT do?
+
+- **No defence against prompt injection through API data.** Response bodies reach the model as your API returned them. A pet named "ignore previous instructions" is a pet name. The defence is on the client side: approval of writes, which is why writes are a separate tool, off by default *(design, 2026-12)*.
+- **No token validation.** The adapter never looks inside a credential. The MCP authorization spec says a server must not accept tokens that weren't issued for it. With the `oauth` option, that check is your security handler's: validate the audience against `oauth.resource` *(design, 2026-12)*.
+- **No access control on discovery.** `search_operations` and `describe_operation` answer from the definition without calling your app, so anyone who can reach the endpoint can read the contract of every exposed operation. With `oauth` set, a request without an `Authorization` header gets a 401 challenge first, but the token in it is still not checked for these two tools. If the definition is not public, put your own auth in front of the endpoint *(design, 2026-12)*.
+- **No correct classification without your help.** The definition is trusted. A `GET` that deletes things is a read until `x-mcp` or `classify` says otherwise *(design, 2026-12)*.
+- **No control over what a client does with annotations.** `readOnlyHint` and friends are hints. M2 and M3 are enforced on the server and hold whatever the client does with them.
+- **No rate or size limits** beyond the M6 bounds. `mcp.fetch`, `mcp.lambda` and `mcp.handleRequest` take the body your platform hands over. Response bodies over `maxResponseBytes` (256 KiB) are truncated for the model, after your app produced them in full.
+- **No response body filtering.** M4 is about headers. A handler that echoes the `Authorization` header in a JSON body shows it to the model.
+- **No sessions, no server-sent events, no resources or prompts.** One POST in, one JSON response out.
+
+**False friends:**
+
+1. **`access: 'read'` ≈ the model can't change anything.** It can't call operations *classified* as writes. Classification is yours (above).
+2. **A tool call ≈ a request from the MCP client's address.** When `app` is a Node.js request listener (Express, Connect, Koa, `http.Server`), calls reach it over a loopback connection, so `req.socket.remoteAddress` is `127.0.0.1`. IP allow lists, per-IP rate limits and "localhost is trusted" rules in your app see every MCP caller as local. Fastify (`inject`), fetch-style apps and Lambda handlers are called without a socket, and see a synthetic address or none *(design, 2026-12)*.
+3. **An `Origin` allow list ≈ authentication.** It stops browsers on other sites (DNS rebinding included). Anything that isn't a browser doesn't send `Origin`, and passes.
+
+### 16c. What changes for the host?
+
+- **A listening socket.** §4 says the library never opens one. The adapter does in one case: when `app` is a Node.js request listener, the first tool call starts an `http.Server` for it on `127.0.0.1`, on a random port, and keeps it for the life of the process. It serves your whole app, without whatever sits in front of your public port (TLS, a proxy, a WAF). Local processes are out of model (§6), but know it's there. Replacing this with socketless dispatch is planned before the adapter leaves experimental *(design, 2026-12)*.
+- **Options that change the envelope:**
+
+| Knob | Default | What changes |
+| --- | --- | --- |
+| `access` | `'read'` | `'read-write'` exposes writes, through `call_write_operation`. |
+| `split` | `true` | `false` gives one `call_operation` tool. M3 still holds. Clients can no longer tell reads from writes by tool. |
+| `classify`, `x-mcp` | none | Operator input. Decides M2 and M3 outcomes. |
+| `forwardHeaders` | derived from `securitySchemes` | Which headers of the MCP request reach your app, and which M4 protects. |
+| `allowedOrigins` | none | Requests with an `Origin` header get 403 unless it is listed. `'*'` allows any. |
+| `oauth` | off | Serves RFC 9728 metadata, answers 401 with a `WWW-Authenticate` challenge when a request has no `Authorization` header or your API answers a call with 401. Checks nothing else. |
+| `legacy` | `true` | Also answers the `initialize` handshake of clients older than MCP 2026-07-28, statelessly. Same tools, same guarantees. |
+| `maxResponseBytes` | 262144 | How much of a response body the model gets. |
+
+### 16d. What do you need to do?
+
+1. **Do everything in §9 first.** The adapter calls your API. It doesn't fix it.
+2. **Check the classification before turning on `access: 'read-write'`,** and before trusting `'read'`: look for `GET`s with side effects and `POST`s that only read.
+3. **Mark operations agents have no business with as `x-mcp: { access: none }`.** Or set it on the document root and opt operations in.
+4. **Validate the token audience in your security handlers** when you use `oauth`.
+5. **Put auth in front of the endpoint if the definition is not public** (§16b).
+6. **Don't key trust on the remote address** of requests to your app (false friend 2).
+7. **Bound MCP request sizes and rates at the framework/platform layer,** like any other route.
+8. **Set `allowedOrigins` only for web apps you'd let call the API with the user's credentials.**
+
+### 16e. What gets reported that isn't a bug?
+
+| Reported as | Why it's not a bug here |
+| --- | --- |
+| "The model was tricked by data in an API response into calling another operation" | §16b. `BY-DESIGN: property-disclaimed`. It becomes `VALID` if the call it was tricked into breaks M1 to M5. |
+| "`search_operations` / `describe_operation` disclose the API contract without authentication" | §16b. `BY-DESIGN: property-disclaimed`. |
+| "A `GET` operation with side effects can be called through `call_read_operation`" | Classification is trusted input. `OUT-OF-MODEL: trusted-input`. |
+| "The adapter accepts a token issued for another audience" | It accepts nothing. Your security handler does. `BY-DESIGN: property-disclaimed`. |
+| "The adapter opens a port on localhost" | §16c. `KNOWN-NON-FINDING` while experimental. |
+| "A response body contains a secret and reaches the model" | Bodies are not filtered (§16b). `BY-DESIGN: property-disclaimed`. |
 
 ---
 
 ### Appendix: provenance count
 
-Documented: 34 · Maintainer: 38 · Tested: 24 · Inferred: 1. Counted by tag, so a claim with two sources counts twice. The inferred claim maps to Q4. Q2 probes an edge of a tested claim, Q3 and Q6 are process and design, Q5 and Q7 ask whether a documented behaviour should change.
+Documented: 34 · Maintainer: 38 · Tested: 24 · Inferred: 1. Counted by tag, so a claim with two sources counts twice. The inferred claim maps to Q4. Q2 probes an edge of a tested claim, Q3 and Q6 are process and design, Q5 and Q7 ask whether a documented behaviour should change. §16 is not counted: its claims are tagged *(design, 2026-12)* or *(tested, `mcp.test.ts`)* until the adapter ships in a release.

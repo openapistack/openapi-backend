@@ -204,6 +204,10 @@ const RESERVED_REQUEST_HEADERS = new Set([
   'transfer-encoding',
   'upgrade',
   'forwarded',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'x-real-ip',
 ]);
 
 // response headers that are useful to a model. Headers documented for the response in the definition are added
@@ -662,12 +666,18 @@ async function handleFetch(handleRequest: McpServer['handleRequest'], request: R
   } catch {
     path = undefined;
   }
-  const response = await handleRequest({
-    method,
-    headers,
-    body: method === 'POST' ? await request.text() : undefined,
-    path,
-  });
+  let response: McpResponse;
+  try {
+    response = await handleRequest({
+      method,
+      headers,
+      body: method === 'POST' ? await request.text() : undefined,
+      path,
+    });
+  } catch {
+    // the body could not be read
+    response = rpcError(400, null, ERROR_PARSE, 'Parse error');
+  }
   return new Response(response.body === undefined ? null : JSON.stringify(response.body), {
     status: response.status,
     headers: response.headers,
@@ -1024,7 +1034,12 @@ function parameterSchema(parameter: ParameterObject): JsonObject {
 function settableHeaders(catalog: Catalog, operation: Operation): ParameterObject[] {
   return ((operation.parameters || []) as ParameterObject[]).filter((parameter) => {
     const name = String(parameter?.name || '').toLowerCase();
-    return parameter?.in === 'header' && !RESERVED_REQUEST_HEADERS.has(name) && !catalog.credentialHeaders.has(name);
+    return (
+      parameter?.in === 'header' &&
+      !RESERVED_REQUEST_HEADERS.has(name) &&
+      !name.startsWith('x-forwarded-') &&
+      !catalog.credentialHeaders.has(name)
+    );
   });
 }
 

@@ -29,6 +29,7 @@ const createDefinition = (): any => ({
           { name: 'tags', in: 'query', explode: false, schema: { type: 'array', items: { type: 'string' } } },
           { name: 'x-request-id', in: 'header', schema: { type: 'string' } },
           { name: 'x-api-key', in: 'header', schema: { type: 'string' } },
+          { name: 'x-forwarded-user', in: 'header', schema: { type: 'string' } },
         ],
         responses: {
           200: {
@@ -419,7 +420,7 @@ describe('createMcpServer', () => {
       }
     });
 
-    test('never rejects', async () => {
+    test('M6: never rejects', async () => {
       const { mcp } = await setup();
       const res: any = await mcp.handleRequest(undefined as any);
       expect(res.status).toBe(500);
@@ -886,11 +887,16 @@ describe('createMcpServer', () => {
       );
     });
 
-    test('treats access: none operations as if they did not exist', async () => {
+    test('M3: treats access: none operations as if they did not exist', async () => {
       const { mcp } = await setup({ access: 'read-write' });
       expect(errorText(await callTool(mcp, 'describe_operation', { operationId: 'reindex' }))).toBe(
         'Unknown operation reindex. Find operations with search_operations.',
       );
+      // and are never suggested
+      expect(errorText(await callTool(mcp, 'describe_operation', { operationId: 'reindx' }))).toBe(
+        'Unknown operation reindx. Find operations with search_operations.',
+      );
+      expect((await callTool(mcp, 'search_operations', { query: 'reindex' })).structuredContent.total).toBe(0);
     });
   });
 
@@ -949,7 +955,7 @@ describe('createMcpServer', () => {
       expect(result.structuredContent).toMatchObject({ status: 200, body: [{ id: 1 }] });
     });
 
-    test('the read tool never calls a write', async () => {
+    test('M2: the read tool never calls a write', async () => {
       const { mcp, seen } = await setup({ access: 'read-write' });
       const result = await callTool(mcp, 'call_read_operation', {
         operationId: 'createPet',
@@ -961,7 +967,7 @@ describe('createMcpServer', () => {
       expect(seen).toEqual([]);
     });
 
-    test('writes are not callable on a server that exposes reads only', async () => {
+    test('M3: writes are not callable on a server that exposes reads only', async () => {
       const { mcp, seen } = await setup();
       const result = await callTool(mcp, 'call_read_operation', { operationId: 'deletePetById', params: { id: 1 } });
       expect(errorText(result)).toBe('deletePetById is a write operation. This server exposes reads only.');
@@ -986,14 +992,14 @@ describe('createMcpServer', () => {
       expect(replaced.structuredContent.body).toEqual({ id: 7, name: 'Nermal', type: 'cat' });
     });
 
-    test('access: none operations are not callable', async () => {
+    test('M1, M3: access: none operations are not callable', async () => {
       const { mcp, seen } = await setup({ access: 'read-write' });
       const result = await callTool(mcp, 'call_write_operation', { operationId: 'reindex' });
       expect(errorText(result)).toContain('Unknown operation reindex');
       expect(seen).toEqual([]);
     });
 
-    test('never dispatches arguments that fail validation', async () => {
+    test('M5: never dispatches arguments that fail validation', async () => {
       const { mcp, seen } = await setup({ access: 'read-write' });
       const invalid = async (body: unknown) =>
         errorText(await callTool(mcp, 'call_write_operation', { operationId: 'createPet', body }));
@@ -1015,6 +1021,71 @@ describe('createMcpServer', () => {
       expect(seen).toEqual([]);
     });
 
+    test('M5: validates before dispatch even when the API would let the request through', async () => {
+      // non-strict, and no validationFail handler: api.handleRequest() would call the operation handler
+      const handled: string[] = [];
+      const api = new OpenAPIBackend({ definition: createDefinition(), quick: true });
+      api.register({
+        createPet: (c: Context, _req: express.Request, res: express.Response) => {
+          handled.push(c.operation.operationId as string);
+          return res.status(201).json({ id: 2 });
+        },
+      });
+      await api.init();
+      const app = express();
+      app.use(express.json());
+      app.use((req, res) => api.handleRequest(req as any, req, res));
+      const mcp = createMcpServer(api, { app, access: 'read-write' });
+
+      const invalid = await callTool(mcp, 'call_write_operation', { operationId: 'createPet', body: { name: 5 } });
+      expect(errorText(invalid)).toContain('The arguments for createPet are not valid:');
+      expect(handled).toEqual([]);
+
+      const valid = await callTool(mcp, 'call_write_operation', {
+        operationId: 'createPet',
+        body: { name: 'Odie', type: 'dog' },
+      });
+      expect(valid.structuredContent.status).toBe(201);
+      expect(handled).toEqual(['createPet']);
+    });
+
+    test('M6: malformed tool arguments are tool errors', async () => {
+      const { mcp, seen } = await setup({ access: 'read-write' });
+      const values: any[] = [
+        null,
+        1,
+        'x',
+        [],
+        [1],
+        { a: 1 },
+        true,
+        '__proto__',
+        { __proto__: null },
+        { constructor: 'x' },
+      ];
+      for (const tool of ['call_read_operation', 'call_write_operation', 'describe_operation', 'search_operations']) {
+        for (const value of values) {
+          const calls = [
+            value,
+            { operationId: value },
+            { operationId: 'getPets', params: value, query: value, headers: value },
+            { operationId: 'createPet', body: value },
+            { operationId: 'getPetById', params: { id: value } },
+            { query: value, tag: value, access: value, limit: value, cursor: value },
+          ];
+          for (const args of calls) {
+            const res = await rpc(mcp, 'tools/call', { name: tool, arguments: args });
+            expect(res.status).toBe(200);
+            expect(res.body.error).toBeUndefined();
+            expect(Array.isArray(res.body.result.content)).toBe(true);
+          }
+        }
+      }
+      // only the calls that happened to be valid were dispatched
+      const dispatched = new Set(seen.map((request) => request.operationId));
+      expect([...dispatched].sort()).toEqual(['getPetById', 'getPets']);
+    });
+
     test('explains arguments in the wrong place', async () => {
       const { mcp, seen } = await setup({ access: 'read-write' });
       const flat = await callTool(mcp, 'call_read_operation', { operationId: 'getPetById', id: 1 });
@@ -1030,7 +1101,7 @@ describe('createMcpServer', () => {
       expect(seen).toEqual([]);
     });
 
-    test('a path parameter cannot reach another operation', async () => {
+    test('M1: a path parameter cannot reach another operation', async () => {
       const { mcp, seen } = await setup();
       // /owners/me is its own operation: the name "me" can't be used to reach it through getOwner
       const result = await callTool(mcp, 'call_read_operation', { operationId: 'getOwner', params: { name: 'me' } });
@@ -1098,6 +1169,8 @@ describe('createMcpServer', () => {
       const denied = await callTool(mcp, 'call_read_operation', args, { authorization: 'Bearer bad-token' });
       expect(denied.isError).toBe(true);
       expect(denied.structuredContent).toMatchObject({ status: 401, body: { message: 'unauthorized' } });
+      // M4: the challenge of the API is not passed to the model
+      expect(denied.structuredContent.headers['www-authenticate']).toBeUndefined();
 
       const anonymous = await callTool(mcp, 'call_read_operation', args);
       expect(anonymous.structuredContent.status).toBe(401);
@@ -1137,9 +1210,9 @@ describe('createMcpServer', () => {
       expect(seen[0].headers['authorization']).toBeUndefined();
     });
 
-    test('a tool call cannot set a header that carries credentials', async () => {
+    test('M4: a tool call cannot set a header that carries credentials', async () => {
       const { mcp, seen } = await setup();
-      for (const name of ['Authorization', 'x-api-key', 'cookie', 'host', 'x-forwarded-for']) {
+      for (const name of ['Authorization', 'x-api-key', 'cookie', 'host', 'x-forwarded-for', 'X-Forwarded-User']) {
         const result = await callTool(mcp, 'call_read_operation', {
           operationId: 'getPets',
           headers: { [name]: 'stolen' },
@@ -1157,7 +1230,7 @@ describe('createMcpServer', () => {
       expect(seen).toEqual([]);
     });
 
-    test('only passes on response headers that are documented or harmless', async () => {
+    test('M4: only passes on response headers that are documented or harmless', async () => {
       const { mcp } = await setup();
       const result = await callTool(mcp, 'call_read_operation', { operationId: 'getPets' });
       expect(Object.keys(result.structuredContent.headers).sort()).toEqual(['content-type', 'etag', 'x-total-count']);
@@ -1218,7 +1291,7 @@ describe('createMcpServer', () => {
       expect(await accessOf(mcp)).toMatchObject({ getPets: 'read', createPet: 'write' });
     });
 
-    test('the classify option overrides the definition', async () => {
+    test('M2: the classify option overrides the definition', async () => {
       const { mcp, seen } = await setup({
         access: 'read-write',
         classify: (operation) => {
