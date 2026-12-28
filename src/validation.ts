@@ -741,12 +741,17 @@ export class OpenAPIValidator<D extends Document = Document> {
    * Removes binary properties from the required array in JSON schema, since they cannot be validated.
    *
    * @param {OpenAPIV3_1.SchemaObject} schema
+   * @param {Set<OpenAPIV3_1.SchemaObject>} [visited] schemas already handled, a dereferenced schema can contain itself
    * @memberof OpenAPIValidator
    */
-  private removeBinaryPropertiesFromRequired(schema: OpenAPIV3_1.SchemaObject): void {
-    if (typeof schema !== 'object' || !schema?.required) {
+  private removeBinaryPropertiesFromRequired(
+    schema: OpenAPIV3_1.SchemaObject,
+    visited = new Set<OpenAPIV3_1.SchemaObject>(),
+  ): void {
+    if (typeof schema !== 'object' || !schema?.required || visited.has(schema)) {
       return;
     }
+    visited.add(schema);
 
     if (schema.properties && schema.required && Array.isArray(schema.required)) {
       const binaryProperties = Object.keys(schema.properties).filter((propName) => {
@@ -761,12 +766,12 @@ export class OpenAPIValidator<D extends Document = Document> {
 
     // Recursively process nested objects and arrays
     if (schema.properties) {
-      Object.values(schema.properties).forEach((prop) => this.removeBinaryPropertiesFromRequired(prop));
+      Object.values(schema.properties).forEach((prop) => this.removeBinaryPropertiesFromRequired(prop, visited));
     }
 
     ['allOf', 'anyOf', 'oneOf'].forEach((key) => {
       if (Array.isArray(schema[key])) {
-        schema[key].forEach((subSchema: any) => this.removeBinaryPropertiesFromRequired(subSchema));
+        schema[key].forEach((subSchema: any) => this.removeBinaryPropertiesFromRequired(subSchema, visited));
       }
     });
   }
