@@ -629,6 +629,67 @@ describe.each([{}, { lazyCompileValidators: true }])('OpenAPIValidator with opts
       });
     });
 
+    describe('request payloads with a recursive schema that has required properties', () => {
+      const validateComment = (commentSchema: SchemaLike, body: unknown) => {
+        const validator = new OpenAPIValidator({
+          definition: {
+            ...meta,
+            paths: {
+              '/comments': {
+                post: {
+                  operationId: 'createComment',
+                  responses: { 200: { description: 'ok' } },
+                  requestBody: { content: { 'application/json': { schema: commentSchema } } },
+                },
+              },
+            },
+          },
+          ...constructorOpts,
+        });
+        return validator.validateRequest({ path: '/comments', method: 'post', headers, body });
+      };
+
+      // same shape as a dereferenced `replyTo: { $ref: '#/components/schemas/Comment' }`
+      const commentSchema: SchemaLike = {
+        type: 'object',
+        required: ['text', 'image'],
+        properties: { text: { type: 'string' }, image: { type: 'string', format: 'binary' } },
+      };
+      commentSchema.properties.replyTo = commentSchema;
+
+      // same shape as a dereferenced `allOf: [{ $ref: '#/components/schemas/Comment' }]` inside of Comment
+      const extendedSchema: SchemaLike = {
+        type: 'object',
+        required: ['text'],
+        properties: { text: { type: 'string' } },
+      };
+      extendedSchema.properties.replyTo = {
+        required: ['author'],
+        allOf: [
+          extendedSchema,
+          { type: 'object', required: ['image'], properties: { image: { type: 'string', format: 'binary' } } },
+        ],
+      };
+
+      test('passes validation when the nested object is valid', async () => {
+        const valid = validateComment(commentSchema, { text: 'second', replyTo: { text: 'first' } });
+        expect(valid.errors).toBeFalsy();
+      });
+
+      test('fails validation when the nested object misses a required property', async () => {
+        const valid = validateComment(commentSchema, { text: 'second', replyTo: {} });
+        expect(valid.errors).toHaveLength(1);
+        expect(valid.errors?.[0]?.instancePath).toBe('/requestBody/replyTo');
+        expect(valid.errors?.[0]?.params?.missingProperty).toBe('text');
+      });
+
+      test('validates a schema that contains itself in allOf', async () => {
+        const valid = validateComment(extendedSchema, { text: 'second', replyTo: { text: 'first' } });
+        expect(valid.errors).toHaveLength(1);
+        expect(valid.errors?.[0]?.params?.missingProperty).toBe('author');
+      });
+    });
+
     describe('request payloads', () => {
       let validator: OpenAPIValidator;
       const petSchema: OpenAPIV3_1.SchemaObject = {
