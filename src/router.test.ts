@@ -232,6 +232,39 @@ describe('OpenAPIRouter', () => {
       expect(parsedRequest.query).toEqual({ limit: '10' });
     });
 
+    test('preserves question marks in query string from path prop', () => {
+      const request = { path: '/pets?next=/foo?bar=1&limit=10', method: 'get', headers };
+
+      const parsedRequest = api.parseRequest(request);
+
+      expect(parsedRequest.query).toEqual({ next: '/foo?bar=1', limit: '10' });
+    });
+
+    test('preserves question marks in query string from query prop', () => {
+      const request = { path: '/pets', query: 'next=/foo?bar=1&limit=10', method: 'get', headers };
+
+      const parsedRequest = api.parseRequest(request);
+
+      expect(parsedRequest.query).toEqual({ next: '/foo?bar=1', limit: '10' });
+    });
+
+    test('preserves question marks in query string from query prop starting with ?', () => {
+      const request = { path: '/pets', query: '?next=/foo?bar=1&limit=10', method: 'get', headers };
+
+      const parsedRequest = api.parseRequest(request);
+
+      expect(parsedRequest.query).toEqual({ next: '/foo?bar=1', limit: '10' });
+    });
+
+    test('parses JSON query parameter containing a question mark from path prop', () => {
+      const request = { path: '/pets?filter={"name":"why?"}', method: 'get', headers };
+
+      const operation = api.getOperation('getPets')!;
+      const parsedRequest = api.parseRequest(request, operation);
+
+      expect(parsedRequest.query.filter).toEqual({ name: 'why?' });
+    });
+
     test("parses query string content 'application/json' as JSON", () => {
       const filterValue = { age: 4, hasOwner: true, name: 'Spot' };
       const encoded = encodeURI(JSON.stringify(filterValue));
