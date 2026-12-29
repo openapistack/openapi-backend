@@ -347,9 +347,17 @@ export class OpenAPIRouter<D extends Document = Document> {
    * @returns {{ [key: string]: unknown }}
    */
   public parseRequestQuery(req: Request): { [key: string]: unknown } {
-    const qs = typeof req.query === 'object' ? new URLSearchParams(req.query).toString() : req.query;
-    const queryString = typeof qs === 'string' ? qs.replace('?', '') : req.path.split('?')[1];
-    return typeof req.query === 'object' ? _.cloneDeep(req.query) : parseQuery(queryString);
+    if (typeof req.query === 'object') {
+      return _.cloneDeep(req.query);
+    }
+    let queryString: string | undefined;
+    if (typeof req.query === 'string') {
+      queryString = req.query.replace(/^\?/, '');
+    } else {
+      const queryIndex = req.path.indexOf('?');
+      queryString = queryIndex === -1 ? undefined : req.path.slice(queryIndex + 1);
+    }
+    return parseQuery(queryString);
   }
 
   /**
