@@ -401,6 +401,10 @@ export function validateNotes(notes, ctx) {
   ) {
     problems.push('contains a URL');
   }
+  // Escapes and entities are decoded by the renderer, after the checks here: a&#64;evil.example becomes an email link.
+  if (/\\|&(?:#\d+|#x[\da-f]+|[a-z][a-z\d]+);/i.test(prose)) problems.push('contains an escape or an HTML entity');
+  // GitHub links owner/repo#123 and owner/repo@sha to other repositories, whatever the number or SHA is here.
+  if (/[\w.-]#\d|[\w.-]@[\da-f]{7,40}\b/i.test(prose)) problems.push('references another repository');
   checkBlocks(prose, problems);
   for (const [, n] of normalized.matchAll(/#(\d+)\b/g)) {
     if (!refs.numbers.has(n)) problems.push(`references #${n}, which is not in the release`);

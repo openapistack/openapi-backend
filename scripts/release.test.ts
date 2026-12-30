@@ -275,6 +275,14 @@ describe('release notes', () => {
       ['an underscore thematic break in a list item', '- ___'],
       ['a title heading', '# 5.22.0'],
       ['an unknown issue reference', '- Fixes #9999'],
+      ['an issue in another repository', '- See evil/repo#1030'],
+      ['a commit in another repository', '- See evil/repo@abc1234 (#1030)'],
+      ['a commit in a fork', '- See evil@abc1234 (#1030)'],
+      ['an escaped reference to another repository', '- See evil/repo\\#1030'],
+      ['an email with a numeric entity', '- Contact security&#64;evil.example (#1030)'],
+      ['an email with a hex entity', '- Contact security&#x40;evil.example (#1030)'],
+      ['an email with a named entity', '- Contact security&commat;evil.example (#1030)'],
+      ['an escape', '- Mirror at www\\.evil.example (#1030)'],
       ['nothing', '   '],
     ])('rejects %s', (_, draft) => {
       expect(validateNotes(draft, ctx)).not.toEqual([]);
@@ -289,6 +297,18 @@ describe('release notes', () => {
         '- Updated `@apidevtools/json-schema-ref-parser@16.0.2` (#1030)',
       ].join('\n');
       expect(validateNotes(draft, ctx)).toEqual([]);
+    });
+
+    test('accepts references, ampersands and code that only look like other repositories or entities', () => {
+      const draft = '- Faster R&D & more (#1030, #1031), see `evil/repo#1030`, `&amp;` and `a\\b` (0a1b2c3, #1020)';
+      expect(validateNotes(draft, ctx)).toEqual([]);
+    });
+
+    test('rejects an entity whose number is a known reference', () => {
+      const withNumber = { commits: [{ ...ctx.commits[0], body: 'See #64' }] };
+      expect(validateNotes('- Contact security&#64;evil.example (#1030)', withNumber)).toEqual([
+        'contains an escape or an HTML entity',
+      ]);
     });
 
     test('rejects an overly long draft', () => {
