@@ -340,7 +340,7 @@ Closed set. A report that doesn't fit isn't "other", it's `MODEL-GAP`.
 
 **Show, don't hypothesise.** A report needs something runnable: the definition, the options, the handlers and the request. "An integrator could configure X" is only a finding if X is a well-formed definition, a default, or an option §4a doesn't rule out.
 
-**Does the model survive contact with real reports?** Five so far:
+**Does the model survive contact with real reports?** Six so far:
 
 | Report | Disposition | Section | Severity | Fixed in | Credit |
 | --- | --- | --- | --- | --- | --- |
@@ -349,10 +349,11 @@ Closed set. A report that doesn't fit isn't "other", it's `MODEL-GAP`.
 | [GHSA-7mmm-8m7g-cp5g](https://github.com/openapistack/openapi-backend/security/advisories/GHSA-7mmm-8m7g-cp5g): fail-open without `unauthorizedHandler` | `VALID-HARDENING`. Non-strict fall-through stays by design in 5.x. Hardened in 5.21.0: once-only warning, and `strict: true` rejects. Fail-closed unconditionally in 6.0. | §4a, §8, P2 | Medium | 5.21.0 | EQSTLab |
 | [GHSA-m748-x4gc-4w5w](https://github.com/openapistack/openapi-backend/security/advisories/GHSA-m748-x4gc-4w5w): `apiRoot` stripping aliased `//pets` onto `/pets` and `/apiadmin` onto `/api/admin` | `VALID` | P3 | Medium | 5.21.2 | p- |
 | [GHSA-fwvf-w25j-mj87](https://github.com/openapistack/openapi-backend/security/advisories/GHSA-fwvf-w25j-mj87): a handler that threw or rejected a falsy reason counted as authorised; a scheme named `authorized` could overwrite the verdict | `VALID`. A regression from the GHSA-j939 fix. | P1 | High | 5.21.2 | p- |
+| The release job in `release.yml` fetched two artifacts by name and attached every file in one of them to the GitHub release, and links and HTML could get past the check on AI-drafted release notes (no advisory: the npm package isn't affected) | `VALID`. Same class as two fixes of 2026-11 (commits `a2f43ef`, `262711c`). | R3, §14 | Low | No release needed: [#1087](https://github.com/openapistack/openapi-backend/pull/1087) | Inanna Malick, who also wrote the patch |
 
-Five out of five route cleanly. 🙏
+Six out of six route cleanly. 🙏
 
-**What the log says.** Two of five broke P1, and one of those was a regression introduced by the other's fix. A change to security requirement evaluation should be tested against every row of the P1 table, not just the reported case.
+**What the log says.** Two of six broke P1, and one of those was a regression introduced by the other's fix. A change to security requirement evaluation should be tested against every row of the P1 table, not just the reported case.
 
 ## 13. What still needs deciding?
 
@@ -430,6 +431,7 @@ One known quirk, so nobody raises a false alarm: the provenance of 5.21.1 names 
 | 2026-09-16 | 5.21.0 | First accepted version. |
 | 2026-09-29 | 5.21.2 | §12 log gains GHSA-m748-x4gc-4w5w and GHSA-fwvf-w25j-mj87, with severity, fix version and credit. P1 table, P2 gate, P3 no-alias rule, P5 and P7 caveats, P8 asymmetry and schema cost. `apiRoot` and template `RegExp` rows updated for 5.21.2. §6 lists adversary capabilities. False friends 8 and 9, §9 items 13 to 16, CodeQL query IDs in §10, a CWE column in §10a. New `unsupported-version` disposition. New §14 (release integrity) and this section. Q1 closed, Q2 corrected, Q5 to Q7 opened. |
 | 2026-10-09 | after 5.21.2 | §14: `release.yml` (GitHub releases with SBOM assets, AI-drafted `CHANGELOG.md`) joins the release path, R3 covers its jobs, and a prompt injection row joins the threats. |
+| 2026-12-30 | after 5.26.1 | §12 log gains the release pipeline report fixed in #1087. |
 
 ---
 
