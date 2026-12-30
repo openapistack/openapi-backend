@@ -1,6 +1,6 @@
 import Ajv from 'ajv';
 import { OpenAPIRouter, OpenAPIValidator } from './index';
-import { OpenAPIV3_1 } from 'openapi-types';
+import { OpenAPIV3, OpenAPIV3_1 } from 'openapi-types';
 import { SchemaLike } from 'mock-json-schema';
 import { SetMatchType } from './backend';
 import * as path from 'path';
@@ -508,6 +508,160 @@ describe.each([{}, { lazyCompileValidators: true }])('OpenAPIValidator with opts
       test(`fails validation for free-form value that's not one of the specified schemas`, async () => {
         const valid = validator.validateRequest({ path: '/pets?arbitraryKeyString=string', method: 'get', headers });
         expect(valid.errors).toHaveLength(1);
+      });
+    });
+
+    describe('exploded form object query parameters', () => {
+      const makeValidator = (parameters: OpenAPIV3.ParameterObject[], coerceTypes = false) =>
+        new OpenAPIValidator({
+          definition: {
+            ...meta,
+            paths: {
+              '/users': {
+                get: {
+                  operationId: 'getUsers',
+                  responses: { 200: { description: 'ok' } },
+                  parameters,
+                },
+              },
+            },
+          },
+          coerceTypes,
+          ...constructorOpts,
+        });
+
+      const baseObjectSchema: OpenAPIV3.SchemaObject = {
+        type: 'object',
+        properties: {
+          role: { type: 'string', enum: ['admin', 'user'] },
+          firstName: { type: 'string' },
+          age: { type: 'integer' },
+          active: { type: 'boolean' },
+        },
+        additionalProperties: false,
+      };
+
+      test('validates explicit style=form, explode=true object query params', () => {
+        const validator = makeValidator([
+          { in: 'query', name: 'id', style: 'form', explode: true, schema: baseObjectSchema },
+        ]);
+
+        expect(
+          validator.validateRequest({ path: '/users?role=admin&firstName=Alex', method: 'get', headers }).errors,
+        ).toBeFalsy();
+        expect(
+          validator.validateRequest({ path: '/users?role=guest&firstName=Alex', method: 'get', headers }).errors,
+        ).toHaveLength(1);
+        expect(
+          validator.validateRequest({ path: '/users?role=admin&unknown=1', method: 'get', headers }).errors,
+        ).toHaveLength(1);
+      });
+
+      test('validates default omitted style and explode object query params and requiredness', () => {
+        const requiredValidator = makeValidator([
+          { in: 'query', name: 'id', required: true, schema: baseObjectSchema },
+        ]);
+
+        expect(
+          requiredValidator.validateRequest({ path: '/users?role=admin&firstName=Alex', method: 'get', headers })
+            .errors,
+        ).toBeFalsy();
+
+        const missing = requiredValidator.validateRequest({ path: '/users', method: 'get', headers });
+        expect(missing.valid).toBe(false);
+        expect(missing.errors?.[0].keyword).toBe('required');
+        expect(missing.errors?.[0].params).toEqual({ missingProperty: 'id' });
+
+        const nestedRequiredValidator = makeValidator([
+          { in: 'query', name: 'id', schema: { ...baseObjectSchema, required: ['role'] } },
+        ]);
+        expect(nestedRequiredValidator.validateRequest({ path: '/users', method: 'get', headers }).errors).toBeFalsy();
+        expect(
+          nestedRequiredValidator.validateRequest({ path: '/users?role=admin', method: 'get', headers }).errors,
+        ).toBeFalsy();
+
+        const missingNested = nestedRequiredValidator.validateRequest({
+          path: '/users?firstName=Alex',
+          method: 'get',
+          headers,
+        });
+        expect(missingNested.valid).toBe(false);
+        expect(missingNested.errors?.[0].params).toEqual({ missingProperty: 'role' });
+      });
+
+      test('validates and coerces non-string properties inside an exploded object query param', () => {
+        const validator = makeValidator([{ in: 'query', name: 'id', schema: baseObjectSchema }], true);
+
+        const valid = validator.validateRequest({
+          path: '/users?role=admin&age=42&active=true',
+          method: 'get',
+          headers,
+        });
+        expect(valid.errors).toBeFalsy();
+        expect(valid.coerced?.query).toEqual({ id: { role: 'admin', age: 42, active: true } });
+
+        expect(validator.validateRequest({ path: '/users?age=not-a-number', method: 'get', headers }).valid).toBe(
+          false,
+        );
+      });
+
+      test('gives explicit query parameters precedence alongside exploded object params', () => {
+        const validator = makeValidator([
+          { in: 'query', name: 'id', style: 'form', explode: true, schema: baseObjectSchema },
+          { in: 'query', name: 'role', schema: { type: 'string', enum: ['owner'] } },
+        ]);
+
+        expect(
+          validator.validateRequest({ path: '/users?role=owner&firstName=Alex', method: 'get', headers }).errors,
+        ).toBeFalsy();
+        expect(
+          validator.validateRequest({ path: '/users?role=admin&firstName=Alex', method: 'get', headers }).valid,
+        ).toBe(false);
+      });
+
+      test('keeps deepObject and explode=false behavior unchanged', () => {
+        const deepObjectValidator = makeValidator([
+          { in: 'query', name: 'id', style: 'deepObject', explode: true, schema: baseObjectSchema },
+        ]);
+        expect(
+          deepObjectValidator.validateRequest({
+            path: '/users?id[role]=admin&id[firstName]=Alex',
+            method: 'get',
+            headers,
+          }).errors,
+        ).toBeFalsy();
+        expect(
+          deepObjectValidator.validateRequest({ path: '/users?role=admin&firstName=Alex', method: 'get', headers })
+            .valid,
+        ).toBe(false);
+
+        const nonExplodedValidator = makeValidator([
+          { in: 'query', name: 'id', style: 'form', explode: false, schema: baseObjectSchema },
+        ]);
+        expect(
+          nonExplodedValidator.validateRequest({ path: '/users?role=admin&firstName=Alex', method: 'get', headers })
+            .valid,
+        ).toBe(false);
+      });
+
+      test('rejects prototype keys instead of accepting or polluting Object.prototype', () => {
+        const unsafeSchema: OpenAPIV3.SchemaObject = {
+          type: 'object',
+          properties: {
+            role: { type: 'string' },
+            constructor: { type: 'string' as const },
+            prototype: { type: 'string' },
+          },
+          additionalProperties: false,
+        };
+        const validator = makeValidator([{ in: 'query', name: 'id', schema: unsafeSchema }]);
+        const maliciousQuery = JSON.parse(
+          '{"role":"admin","__proto__":{"polluted":true},"constructor":"bad","prototype":"bad"}',
+        );
+
+        const res = validator.validateRequest({ path: '/users', query: maliciousQuery, method: 'get', headers });
+        expect(res.valid).toBe(false);
+        expect(({} as Record<string, unknown>).polluted).toBeUndefined();
       });
     });
 

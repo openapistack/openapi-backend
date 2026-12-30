@@ -98,6 +98,95 @@ function isArraySchema(schema: unknown) {
   return type === 'array' || (Array.isArray(type) && type.includes('array'));
 }
 
+const UNSAFE_QUERY_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isObjectSchema(schema: unknown): schema is { type?: unknown; properties: Record<string, unknown> } {
+  if (!schema || typeof schema !== 'object' || '$ref' in schema) {
+    return false;
+  }
+  const { type, properties } = schema as { type?: unknown; properties?: unknown };
+  const isObjectType = type === 'object' || (Array.isArray(type) && type.includes('object'));
+  return isObjectType && Boolean(properties) && typeof properties === 'object' && !Array.isArray(properties);
+}
+
+function isExplodedFormObjectParameter(
+  parameter: unknown,
+): parameter is { name: string; schema: { type?: unknown; properties: Record<string, unknown> } } {
+  if (!parameter || typeof parameter !== 'object' || '$ref' in parameter) {
+    return false;
+  }
+  const param = parameter as OpenAPIV3.ParameterObject | OpenAPIV3_1.ParameterObject;
+  if (param.in !== 'query' || (param.content && Object.keys(param.content).length > 0)) {
+    return false;
+  }
+  const style = param.style || 'form';
+  const explode = param.explode ?? style === 'form';
+  return style === 'form' && explode === true && isObjectSchema(param.schema);
+}
+
+/**
+ * Groups top-level query keys declared on exploded form object parameters (style: form, explode: true — the OpenAPI
+ * default for query parameters) back under their parameter name. Explicit query parameters keep precedence, free-form
+ * object schemas without `properties` are left alone, and prototype keys are ignored.
+ */
+function parseExplodedFormObjectQueryParams(query: { [key: string]: unknown }, parameters: unknown[]): void {
+  const explicitParamNames = new Set<string>();
+  for (const parameter of parameters) {
+    if (!parameter || typeof parameter !== 'object' || '$ref' in parameter) {
+      continue;
+    }
+    const param = parameter as OpenAPIV3.ParameterObject | OpenAPIV3_1.ParameterObject;
+    if (param.in === 'query') {
+      explicitParamNames.add(param.name);
+    }
+  }
+
+  const seenParams = new Set<string>();
+  const claimedProps = new Set<string>();
+  for (const parameter of parameters) {
+    if (!parameter || typeof parameter !== 'object' || '$ref' in parameter) {
+      continue;
+    }
+    const param = parameter as OpenAPIV3.ParameterObject | OpenAPIV3_1.ParameterObject;
+    if (param.in !== 'query' || seenParams.has(param.name)) {
+      continue;
+    }
+    seenParams.add(param.name);
+
+    if (
+      !isExplodedFormObjectParameter(param) ||
+      UNSAFE_QUERY_KEYS.has(param.name) ||
+      Object.prototype.hasOwnProperty.call(query, param.name)
+    ) {
+      continue;
+    }
+
+    const assembled: { [key: string]: unknown } = {};
+    let hasProperty = false;
+    for (const propName of Object.keys(param.schema.properties)) {
+      if (
+        UNSAFE_QUERY_KEYS.has(propName) ||
+        explicitParamNames.has(propName) ||
+        claimedProps.has(propName) ||
+        !Object.prototype.hasOwnProperty.call(query, propName) ||
+        query[propName] === undefined
+      ) {
+        continue;
+      }
+      assembled[propName] = query[propName];
+      claimedProps.add(propName);
+      hasProperty = true;
+    }
+
+    if (hasProperty) {
+      for (const propName of Object.keys(assembled)) {
+        delete query[propName];
+      }
+      query[param.name] = assembled;
+    }
+  }
+}
+
 /**
  * A parameter is identified by its location and name. Header names are case-insensitive
  */
@@ -446,6 +535,11 @@ export class OpenAPIRouter<D extends Document = Document> {
             }
           }
         }
+      }
+
+      // group exploded form object query parameters (style: form, explode: true) under their parameter name
+      if (operation.parameters?.length) {
+        parseExplodedFormObjectQueryParams(query, operation.parameters);
       }
 
       // parse path and header parameters with an array schema (style: simple, values separated by commas)
