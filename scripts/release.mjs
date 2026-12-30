@@ -233,34 +233,201 @@ export function allowedRefs(ctx) {
   };
 }
 
+// Strips single-line, single-backtick inline code spans (such as `Promise<void>`) in a way that stays aligned with
+// CommonMark parsing. Rejects multi-backtick runs, backslash-escaped backticks outside code spans, and unmatched
+// backticks so a draft cannot desync the prose checks from the Markdown renderer.
+function stripInlineCode(text) {
+  const problems = [];
+  if (/`{2,}/.test(text)) problems.push('contains multi-backtick code syntax');
+  const outLines = [];
+  for (const line of text.split('\n')) {
+    let out = '';
+    let i = 0;
+    let inCode = false;
+    while (i < line.length) {
+      const ch = line[i];
+      if (!inCode && ch === '\\' && i + 1 < line.length) {
+        if (line[i + 1] === '`') problems.push('contains an escaped backtick');
+        out += ch + line[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === '`') {
+        inCode = !inCode;
+        if (!inCode) out += '``';
+        i += 1;
+        continue;
+      }
+      if (!inCode) out += ch;
+      i += 1;
+    }
+    if (inCode) {
+      problems.push('contains an unmatched backtick');
+      outLines.push(line);
+    } else {
+      outLines.push(out);
+    }
+  }
+  return { prose: outLines.join('\n'), problems };
+}
+
+// Expands tabs to 4-column stops per CommonMark block-structure rules.
+function expandTabs(line) {
+  let out = '';
+  for (const ch of line) {
+    if (ch === '\t') out += ' '.repeat(4 - (out.length % 4));
+    else out += ch;
+  }
+  return out;
+}
+
+// Walks each line of prose (with single-backtick inline code already stripped) through arbitrary nested CommonMark
+// block containers (blockquotes `>` and bullet/ordered list markers) to detect fenced/indented code blocks, headings,
+// setext underlines, thematic breaks, GFM table delimiter rows, and link reference definitions at every nesting depth.
+function checkBlocks(prose, problems) {
+  let inParagraph = false;
+  for (const rawLine of prose.split('\n')) {
+    const expanded = expandTabs(rawLine);
+    if (!expanded.trim()) {
+      inParagraph = false;
+      continue;
+    }
+
+    // Top-level indented code block (cannot interrupt an open paragraph in CommonMark).
+    if (!inParagraph && /^ {4}/.test(expanded)) {
+      problems.push('contains a code block');
+      continue;
+    }
+
+    let rest = expanded;
+    let rawRest = rawLine;
+    let inContainer = false;
+    const hasLeadingIndent = /^ +/.test(expanded);
+    inParagraph = false;
+
+    for (let trimmed = rest.replace(/^ +/, ''); trimmed; trimmed = rest.replace(/^ +/, '')) {
+      // Thematic break or setext heading underline at this nesting depth (checked before list-marker peeling
+      // so `* * *`, `- - -`, `---`, `___`, `===` inside containers are caught before `-` or `*` is peeled).
+      if (/^(?:=+|-+|(?:\* *){3,}|(?:- *){3,}|(?:_ *){3,}) *$/.test(trimmed)) {
+        problems.push('contains a setext heading or horizontal rule');
+        break;
+      }
+
+      // GFM table delimiter row (e.g. `| - | - |`, `- | -`, `:---:`) at this nesting depth. Tables are not
+      // used in release notes, and in GFM a table terminates a paragraph so a following 4-space indented line
+      // starts an indented code block.
+      if (/^(?:[|] *)?:?-+:?(?: *[|] *:?-+:?)*(?: *[|])? *$/.test(trimmed)) {
+        problems.push('contains a markdown table');
+        break;
+      }
+
+      // Fenced code block (`~~~` or multi-backtick fence) at this nesting depth.
+      if (/^(?:`{3,}|~{3,})/.test(trimmed)) {
+        problems.push('contains a code block');
+        break;
+      }
+
+      // ATX heading at this nesting depth: only unindented top-level `### <AllowedSection>` is permitted.
+      const heading = /^(#{1,6})(?: +(.*)| *)$/.exec(trimmed);
+      if (heading) {
+        const [, level, title = ''] = heading;
+        if (inContainer || hasLeadingIndent || level !== '###' || !SECTIONS.includes(title.trim())) {
+          problems.push(`unexpected heading "${level}${title ? ` ${title}` : ''}"`);
+        }
+        break;
+      }
+
+      // Reference-style link definition at this nesting depth.
+      if (/^\[(?:[^[\]\\]|\\[\s\S])*\]:/.test(trimmed)) {
+        problems.push('contains a markdown link or image');
+        break;
+      }
+
+      // Peel one CommonMark container marker (blockquote `>` or bullet/ordered list marker).
+      const rawTrimmed = rawRest.replace(/^[ \t]+/, '');
+      const container = /^(?:>|(?:[-*+]|\d{1,9}[.)])(?=[ \t]|$))/.exec(rawTrimmed);
+      if (!container) {
+        inParagraph = true;
+        break;
+      }
+
+      inContainer = true;
+      const markerLen = container[0].length;
+      // After a blockquote marker (optional single space) or list marker (single separator space),
+      // 4+ expanded spaces or a literal tab before content starts an indented code block.
+      const afterExp = trimmed.slice(markerLen);
+      const afterRaw = rawTrimmed.slice(markerLen);
+      const postMarkerExp = afterExp.startsWith(' ') ? afterExp.slice(1) : afterExp;
+      const postMarkerRaw = afterRaw.startsWith(' ') ? afterRaw.slice(1) : afterRaw;
+
+      if (postMarkerExp.trim() && (/^ {4}/.test(postMarkerExp) || /^\t/.test(postMarkerRaw))) {
+        problems.push('contains a code block');
+        break;
+      }
+
+      rest = postMarkerExp;
+      rawRest = postMarkerRaw;
+    }
+  }
+}
+
+// A GFM bare email autolink. Checked against prose only: cmark-gfm's autolink extension postprocesses text nodes, so
+// an address inside an inline code span is never linked, while `pkg@semver` notation outside one stays rejected.
+const EMAIL = /[\w.!#$%&'*+/=?^`{|}~-]@[a-z0-9_-]+(?:\.[a-z0-9_-]+)+/i;
+
 // Returns the list of problems with an AI draft. An empty list means it can be published as is.
 export function validateNotes(notes, ctx) {
+  const normalized = notes.replace(/\r\n?/g, '\n');
   const problems = [];
+  if (!normalized.trim()) problems.push('empty');
+  if (normalized.length > MAX_NOTES_LENGTH) {
+    problems.push(`longer than ${MAX_NOTES_LENGTH} characters`);
+    return problems;
+  }
   const refs = allowedRefs(ctx);
-  if (!notes.trim()) problems.push('empty');
-  if (notes.length > MAX_NOTES_LENGTH) problems.push(`longer than ${MAX_NOTES_LENGTH} characters`);
-  // Inline code renders as text, so `Promise<void>` is fine. URLs are rejected inside it too.
-  const prose = notes.replace(/`[^`\n]*`/g, '``');
-  if (/<[a-z!/?]/i.test(prose)) problems.push('contains HTML or an autolink');
-  if (/\]\s*[([]|^\s*\[[^\]]*\]:/m.test(prose)) problems.push('contains a markdown link or image');
-  if (/\b[a-z][a-z0-9+.-]*:\/\/|\bwww\.|\b(javascript|data|vbscript|file|mailto):/i.test(notes)) {
+  // Inline code renders as text, so `Promise<void>` is fine. URLs are rejected inside it too, but GFM autolinks
+  // text nodes only, so an address in a code span is inert and `qs@6.15.3` can be named as is.
+  const { prose, problems: codeProblems } = stripInlineCode(normalized);
+  problems.push(...codeProblems);
+  if (/<[a-z!/?]/i.test(prose) || /<[^\s<>]+@[^\s<>]+>/.test(normalized)) {
+    problems.push('contains HTML or an autolink');
+  }
+  if (/\]\s*[([]|^[ \t]*(?:(?:>|[-*+]|\d+[.)])[ \t]*)*\[(?:[^[\]\\]|\\[\s\S])*\]:/m.test(prose)) {
+    problems.push('contains a markdown link or image');
+  }
+  if (
+    /:\/\/|www\.|(?:javascript|data|vbscript|file|mailto):|\/\/[a-z0-9_-]+(?:\.[a-z0-9_-]+)+/i.test(normalized) ||
+    EMAIL.test(prose)
+  ) {
     problems.push('contains a URL');
   }
-  if (/^\s*(```|~~~)/m.test(notes)) problems.push('contains a code block');
-  for (const [, level, title] of notes.matchAll(/^(#{1,6})[ \t]+(.*)$/gm)) {
-    if (level !== '###' || !SECTIONS.includes(title.trim())) problems.push(`unexpected heading "${level} ${title}"`);
-  }
-  for (const [, n] of notes.matchAll(/#(\d+)\b/g)) {
+  // Escapes and entities are decoded by the renderer, after the checks here: a&#64;evil.example becomes an email link.
+  if (/\\|&(?:#\d+|#x[\da-f]+|[a-z][a-z\d]+);/i.test(prose)) problems.push('contains an escape or an HTML entity');
+  // GitHub links owner/repo#123 and owner/repo@sha to other repositories, whatever the number or SHA is here.
+  if (/[\w.-]#\d|[\w.-]@[\da-f]{7,40}\b/i.test(prose)) problems.push('references another repository');
+  checkBlocks(prose, problems);
+  for (const [, n] of normalized.matchAll(/#(\d+)\b/g)) {
     if (!refs.numbers.has(n)) problems.push(`references #${n}, which is not in the release`);
   }
   return [...new Set(problems)];
 }
 
-const MENTION = /(^|[^\w`[/])@([a-z\d](?:[a-z\d-]*[a-z\d])?)(?![\w/-])/gi;
+// A GitHub mention: `@` and a login, not glued to a word, a path or a link target. The boundary is a lookbehind so
+// text right after an inline code span is still scanned, and the replacement never re-emits a consumed character.
+const MENTION = /(?<![\w[/])@([a-z\d](?:[a-z\d-]*[a-z\d])?)(?![\w/-])/gi;
+const CODE_SPAN = /`[^`\n]*`/;
+// Code spans come first, so mentions inside one are left alone.
+const MENTION_OR_CODE_SPAN = new RegExp(`${CODE_SPAN.source}|${MENTION.source}`, 'gi');
 
 // Wraps @mentions of anyone who didn't author a pull request in this release in backticks, so nobody gets pinged.
+// A mention that touches an inline code span gets a space, so the backticks wrapped around it can never meet the
+// backticks of the span: `code`@someone becomes `code` `@someone`, never `code``@someone`.
 export const neutralizeMentions = (text, refs) =>
-  text.replace(MENTION, (m, pre, login) => (refs.authors.has(login.toLowerCase()) ? m : `${pre}\`@${login}\``));
+  text.replace(MENTION_OR_CODE_SPAN, (match, login, offset, whole) => {
+    if (!login || refs.authors.has(login.toLowerCase())) return match;
+    const space = (i) => (whole[i] === '`' ? ' ' : '');
+    return `${space(offset - 1)}\`@${login}\`${space(offset + match.length)}`;
+  });
 
 const escapeMarkdown = (text) => text.replace(/[<>[\]\\`*_|]/g, (c) => `\\${c}`);
 
@@ -293,8 +460,8 @@ export function linkify(notes, ctx) {
             .replace(/(^|[^\w[/])#(\d+)\b/g, (m, pre, n) =>
               refs.numbers.has(n) ? `${pre}[#${n}](${base}/${refs.pulls.has(n) ? 'pull' : 'issues'}/${n})` : m,
             )
-            .replace(MENTION, (m, pre, login) =>
-              refs.authors.has(login.toLowerCase()) ? `${pre}[@${login}](https://github.com/${login})` : m,
+            .replace(MENTION, (m, login) =>
+              refs.authors.has(login.toLowerCase()) ? `[@${login}](https://github.com/${login})` : m,
             )
             .replace(/(^|[^\w[/])([0-9a-f]{7})\b/g, (m, pre, sha) =>
               refs.shas.has(sha) ? `${pre}[${sha}](${base}/commit/${sha})` : m,

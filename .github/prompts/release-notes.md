@@ -33,6 +33,7 @@ Under each heading, one bullet per user-visible change:
 The notes are checked by a script before they are published. A draft that breaks any rule is discarded and replaced with a plain commit list.
 
 - No links, no URLs, no images, no HTML, no code blocks. Inline code with single backticks is fine. GitHub links `#123`, `@login` and commit SHAs by itself.
+- No tables, block quotes or horizontal rules, and no backslash escapes or HTML entities outside inline code.
 - Only reference pull request and issue numbers, commit SHAs and logins that appear in the input.
 - No headings other than the ones listed above. Don't write a title or version heading, and don't add a closing sentence or sign-off.
 - Under 600 words.
