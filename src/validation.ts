@@ -386,11 +386,17 @@ export class OpenAPIValidator<D extends Document = Document> {
    *
    * @param {*} res
    * @param {(Operation<D> | string)} operation
-   * @package {number} [statusCode]
+   * @param {number} [statusCode]
+   * @param {boolean} [opts.strict] - Reject undeclared statuses and bodies for responses without content.
    * @returns {ValidationResult}
    * @memberof OpenAPIRequestValidator
    */
-  public validateResponse(res: any, operation: Operation<D> | string, statusCode?: number): ValidationResult {
+  public validateResponse(
+    res: any,
+    operation: Operation<D> | string,
+    statusCode?: number,
+    opts?: { strict?: boolean },
+  ): ValidationResult {
     const result: ValidationResult = { valid: true };
     result.errors = [];
 
@@ -403,7 +409,31 @@ export class OpenAPIValidator<D extends Document = Document> {
 
     let validate: ValidateFunction | null = null;
     if (statusCode) {
-      // use specific status code
+      if (opts?.strict) {
+        // The validator map omits responses without a JSON schema. Match the declaration first
+        // so an exact response without a schema cannot inherit a range or default validator.
+        const responses = op.responses ?? this.router.getOperation(operationId)?.responses ?? {};
+        const response = OpenAPIUtils.findStatusCodeMatch(statusCode, responses);
+        if (!response || (_.isEmpty(response.content) && res != null && res !== '')) {
+          return {
+            valid: false,
+            errors: [
+              {
+                keyword: response ? 'responseBody' : 'statusCode',
+                instancePath: '',
+                schemaPath: '#/responses',
+                params: { statusCode },
+                message: response
+                  ? `Response ${statusCode} must have an empty body`
+                  : `Response status ${statusCode} is not declared`,
+              },
+            ],
+          };
+        }
+        if (!response.content?.['application/json']?.schema) {
+          return { valid: true, errors: null };
+        }
+      }
       const validateMap = this.getStatusBasedResponseValidatorForOperation(operationId);
       if (validateMap) {
         validate = OpenAPIUtils.findStatusCodeMatch(statusCode, validateMap);
