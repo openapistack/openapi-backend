@@ -127,9 +127,14 @@ function isExplodedFormObjectParameter(
 /**
  * Groups top-level query keys declared on exploded form object parameters (style: form, explode: true — the OpenAPI
  * default for query parameters) back under their parameter name. Explicit query parameters keep precedence, free-form
- * object schemas without `properties` are left alone, and prototype keys are ignored.
+ * object schemas without `properties` are left alone, undeclared extra keys on schemas combining `properties` and
+ * `additionalProperties` remain ungrouped at top level, and prototype keys are ignored.
  */
 function parseExplodedFormObjectQueryParams(query: { [key: string]: unknown }, parameters: unknown[]): void {
+  if (!query || typeof query !== 'object') {
+    return;
+  }
+
   const explicitParamNames = new Set<string>();
   for (const parameter of parameters) {
     if (!parameter || typeof parameter !== 'object' || '$ref' in parameter) {

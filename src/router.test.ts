@@ -670,6 +670,12 @@ describe('OpenAPIRouter', () => {
         expect(Object.prototype.hasOwnProperty.call(parsed.query.id, 'prototype')).toBe(false);
       });
 
+      test('handles null query without throwing', () => {
+        const operation = { ...api.getOperation('getPets')!, parameters: [idObjectParam] };
+        const parsed = api.parseRequest({ path: '/pets', query: null as any, method: 'get', headers }, operation);
+        expect(parsed.query).toBeNull();
+      });
+
       test('operation-level parameter overrides path-level exploded object parameter', () => {
         const overrideApi = new OpenAPIRouter({
           definition: {
