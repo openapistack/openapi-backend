@@ -61,6 +61,9 @@ export type McpAccess = 'read' | 'write' | 'none';
 /**
  * The `x-mcp` extension. Can be set on an operation, on a path item and on the root of the API definition.
  * The most specific one wins.
+ *
+ * Other tools read the same key. What switches an operation off for them hides it here too: `x-mcp: false`,
+ * `enabled: false`, `hide: true` and `skip: true`.
  */
 export interface McpOperationExtension {
   /** overrides the access class the HTTP method implies. 'none' hides the operation from MCP */
@@ -904,14 +907,59 @@ function extension(value: unknown): McpOperationExtension {
   return _.isPlainObject(value) ? (value as McpOperationExtension) : {};
 }
 
+/*
+ * Other tools read the x-mcp key too, and have their own ways to say that an operation is not for MCP.
+ * An operation that is off for one of them is off here.
+ */
+
+/**
+ * Whether an x-mcp value hides what it is set on for good: `hide` (Redocly, also as `apiCalls.hide` and the older
+ * `docs.hide`) and `skip` (oapi-codegen-dd). Nothing more specific brings the operation back
+ */
+function hides(value: unknown): boolean {
+  if (!_.isPlainObject(value)) {
+    return false;
+  }
+  const ext = value as JsonObject;
+  return ext.hide === true || ext.skip === true || ext.apiCalls?.hide === true || ext.docs?.hide === true;
+}
+
+const OFF_WORDS = ['false', '0', 'no', 'off'];
+const ON_WORDS = ['true', '1', 'yes', 'on'];
+
+/**
+ * What an x-mcp value says as an on/off switch, if anything: a boolean, or a word for one (openapi-mcp-generator,
+ * mcp-from-openapi), or `enabled` (mcp-from-openapi). The most specific switch decides
+ */
+function toggle(value: unknown): boolean | undefined {
+  if (typeof value === 'boolean') {
+    return value;
+  }
+  if (typeof value === 'string') {
+    const word = value.trim().toLowerCase();
+    return OFF_WORDS.includes(word) ? false : ON_WORDS.includes(word) ? true : undefined;
+  }
+  const enabled = _.isPlainObject(value) ? (value as JsonObject).enabled : undefined;
+  return typeof enabled === 'boolean' ? enabled : undefined;
+}
+
 function classifyOperation(state: ServerState, definition: JsonObject, operation: Operation) {
   const defaults = METHOD_DEFAULTS[operation.method.toLowerCase()] || METHOD_DEFAULTS.post;
-  // the most specific x-mcp extension wins, field by field
-  const extensions = [
-    extension((operation as JsonObject)['x-mcp']),
-    extension(definition.paths?.[operation.path]?.['x-mcp']),
-    extension(definition['x-mcp']),
+  // quick mode replaces a path item that is a $ref with its target, and drops what was written next to the $ref
+  const input = state.api.inputDocument as JsonObject;
+  const written = typeof input === 'object' ? input?.paths?.[operation.path] : undefined;
+  // from the most specific place to the least specific one
+  const values = [
+    (operation as JsonObject)['x-mcp'],
+    _.isPlainObject(written) && typeof written.$ref === 'string' ? written['x-mcp'] : undefined,
+    definition.paths?.[operation.path]?.['x-mcp'],
+    definition['x-mcp'],
+    // where Redocly hides a whole API
+    definition.info?.['x-mcp'],
   ];
+  const switchedOff = values.some(hides) || values.map(toggle).find((value) => value !== undefined) === false;
+  // the most specific x-mcp extension wins, field by field
+  const extensions = values.map(extension);
   const pick = <K extends keyof McpOperationExtension>(key: K, valid: (value: unknown) => boolean) =>
     extensions.map((ext) => ext[key]).find(valid) as McpOperationExtension[K] | undefined;
   const isAccess = (value: unknown) => value === 'read' || value === 'write' || value === 'none';
@@ -929,7 +977,8 @@ function classifyOperation(state: ServerState, definition: JsonObject, operation
     }
     override = 'none';
   }
-  const access = (override as McpAccess | undefined) ?? pick('access', isAccess) ?? defaults.access;
+  const access =
+    (override as McpAccess | undefined) ?? (switchedOff ? 'none' : (pick('access', isAccess) ?? defaults.access));
   const read = access === 'read';
   return {
     access: access as McpAccess,

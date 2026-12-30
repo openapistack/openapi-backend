@@ -1568,6 +1568,210 @@ describe('createMcpServer', () => {
       expect(await accessOf(mcp)).toMatchObject({ getPets: 'read', createPet: 'write' });
     });
 
+    describe('M3: what other tools read from x-mcp as off', () => {
+      // hides for good: nothing more specific brings the operation back
+      const hiding: [string, unknown][] = [
+        ['{ hide: true } (Redocly)', { hide: true }],
+        ['{ apiCalls: { hide: true } } (Redocly)', { apiCalls: { hide: true } }],
+        ['{ docs: { hide: true } } (Redocly, deprecated)', { docs: { hide: true } }],
+        ['{ skip: true } (oapi-codegen-dd)', { skip: true }],
+        ['{ hide: true, access: read }', { hide: true, access: 'read' }],
+        ['{ hide: true, enabled: true }', { hide: true, enabled: true }],
+      ];
+      // switches: the most specific one decides
+      const off: [string, unknown][] = [
+        ['false (openapi-mcp-generator, mcp-from-openapi)', false],
+        ['"false"', 'false'],
+        ['" False "', ' False '],
+        ['"no"', 'no'],
+        ['"off"', 'off'],
+        ['"0"', '0'],
+        ['{ enabled: false } (mcp-from-openapi)', { enabled: false }],
+        ['{ enabled: false, access: read }', { enabled: false, access: 'read' }],
+      ];
+      const none: [string, unknown][] = [['{ access: none }', { access: 'none' }]];
+      const all = [...hiding, ...off, ...none];
+
+      const expectHidden = async (mcp: McpServer, seen: unknown[], operationId: string, tool: string, args = {}) => {
+        const found = await callTool(mcp, 'search_operations', { limit: 50 });
+        expect(operationIds(found)).not.toContain(operationId);
+        const described = await callTool(mcp, 'describe_operation', { operationId });
+        expect(errorText(described)).toMatch(new RegExp(`^Unknown operation ${operationId}`));
+        const called = await callTool(mcp, tool, { operationId, ...args });
+        expect(errorText(called)).toMatch(new RegExp(`^Unknown operation ${operationId}`));
+        expect(seen).toEqual([]);
+      };
+      const newPet = { body: { name: 'Odie', type: 'dog' } };
+
+      test.each(all)('x-mcp: %s on an operation hides it', async (_name, value) => {
+        const definition = createDefinition();
+        definition.paths['/pets'].get['x-mcp'] = value;
+        definition.paths['/pets'].post['x-mcp'] = value;
+        const { mcp, seen } = await setup({ access: 'read-write' }, definition);
+        await expectHidden(mcp, seen, 'getPets', 'call_read_operation');
+        await expectHidden(mcp, seen, 'createPet', 'call_write_operation', newPet);
+        // and nothing else
+        expect(await accessOf(mcp)).toMatchObject({ getPetById: 'read', searchPets: 'read' });
+      });
+
+      test.each(all)('x-mcp: %s on a path item hides its operations', async (_name, value) => {
+        const definition = createDefinition();
+        definition.paths['/pets']['x-mcp'] = value;
+        const { mcp, seen } = await setup({ access: 'read-write' }, definition);
+        await expectHidden(mcp, seen, 'getPets', 'call_read_operation');
+        await expectHidden(mcp, seen, 'createPet', 'call_write_operation', newPet);
+        expect(await accessOf(mcp)).toMatchObject({ getPetById: 'read' });
+      });
+
+      test.each(all)('x-mcp: %s on the document root hides every operation', async (_name, value) => {
+        const definition = createDefinition();
+        definition['x-mcp'] = value;
+        // searchPets says access: read in the definition. That only brings it back under access: none
+        delete definition.paths['/pets/search'].post['x-mcp'];
+        const { mcp, seen } = await setup({ access: 'read-write' }, definition);
+        expect(await accessOf(mcp)).toEqual({});
+        await expectHidden(mcp, seen, 'getPets', 'call_read_operation');
+      });
+
+      test.each(all)('x-mcp: %s in info hides every operation', async (_name, value) => {
+        const definition = createDefinition();
+        definition.info['x-mcp'] = value;
+        delete definition.paths['/pets/search'].post['x-mcp'];
+        const { mcp, seen } = await setup({ access: 'read-write' }, definition);
+        expect(await accessOf(mcp)).toEqual({});
+        await expectHidden(mcp, seen, 'createPet', 'call_write_operation', newPet);
+      });
+
+      test.each(all)('x-mcp: %s hides with one call tool too', async (_name, value) => {
+        const definition = createDefinition();
+        definition.paths['/pets'].get['x-mcp'] = value;
+        const { mcp, seen } = await setup({ access: 'read-write', split: false }, definition);
+        await expectHidden(mcp, seen, 'getPets', 'call_operation');
+      });
+
+      test.each(hiding)('x-mcp: %s is not undone by anything more specific', async (_name, value) => {
+        for (const undo of [true, 'true', { enabled: true }, { hide: false }, { access: 'read' }]) {
+          const definition = createDefinition();
+          definition['x-mcp'] = value;
+          definition.paths['/pets']['x-mcp'] = undo;
+          definition.paths['/pets'].get['x-mcp'] = undo;
+          const { mcp, seen } = await setup({ access: 'read-write' }, definition);
+          await expectHidden(mcp, seen, 'getPets', 'call_read_operation');
+        }
+      });
+
+      test.each(off)(
+        'x-mcp: %s is undone by a more specific switch, the way its tool does it',
+        async (_name, value) => {
+          for (const on of [true, 'true', ' Yes ', 'on', '1', { enabled: true }]) {
+            // on the operation, under a root that is off
+            const definition = createDefinition();
+            definition['x-mcp'] = value;
+            definition.paths['/pets'].get['x-mcp'] = on;
+            delete definition.paths['/pets/search'].post['x-mcp'];
+            const { mcp } = await setup({ access: 'read-write' }, definition);
+            expect(await accessOf(mcp)).toEqual({ getPets: 'read' });
+
+            // on the path item, under a root that is off: the HTTP method classifies
+            const paths = createDefinition();
+            paths['x-mcp'] = value;
+            paths.paths['/pets']['x-mcp'] = on;
+            delete paths.paths['/pets/search'].post['x-mcp'];
+            const byPath = await setup({ access: 'read-write' }, paths);
+            // unless the root also says what the operations are
+            const fromRoot = (value as any)?.access;
+            expect(await accessOf(byPath.mcp)).toEqual({ getPets: 'read', createPet: fromRoot ?? 'write' });
+          }
+        },
+      );
+
+      test.each(off)('x-mcp: %s is not undone by access alone', async (_name, value) => {
+        const definition = createDefinition();
+        definition['x-mcp'] = value;
+        // other tools don't read access: for them this operation is still off
+        definition.paths['/pets'].get['x-mcp'] = { access: 'read' };
+        definition.paths['/pets'].post['x-mcp'] = { enabled: true, access: 'read' };
+        delete definition.paths['/pets/search'].post['x-mcp'];
+        const { mcp, seen } = await setup({ access: 'read-write' }, definition);
+        expect(await accessOf(mcp)).toEqual({ createPet: 'read' });
+        await expectHidden(mcp, seen, 'getPets', 'call_read_operation');
+      });
+
+      test('a more specific switch that is off wins over one that is on', async () => {
+        const definition = createDefinition();
+        definition['x-mcp'] = true;
+        definition.paths['/pets']['x-mcp'] = { enabled: true };
+        definition.paths['/pets'].get['x-mcp'] = false;
+        const { mcp, seen } = await setup({ access: 'read-write' }, definition);
+        await expectHidden(mcp, seen, 'getPets', 'call_read_operation');
+        expect(await accessOf(mcp)).toMatchObject({ createPet: 'write', getPetById: 'read' });
+      });
+
+      test('access: none is undone by a more specific access, as before', async () => {
+        const definition = createDefinition();
+        definition['x-mcp'] = { access: 'none' };
+        definition.paths['/pets'].get['x-mcp'] = { access: 'read' };
+        delete definition.paths['/pets/search'].post['x-mcp'];
+        const { mcp } = await setup({ access: 'read-write' }, definition);
+        expect(await accessOf(mcp)).toEqual({ getPets: 'read' });
+      });
+
+      test('an x-mcp written next to the $ref of a path item counts, in quick mode too', async () => {
+        for (const value of [false, { hide: true }, { enabled: false }, { access: 'none' }]) {
+          for (const quick of [true, false]) {
+            const definition = createDefinition();
+            definition['x-shared'] = { pets: definition.paths['/pets'] };
+            definition.paths['/pets'] = { $ref: '#/x-shared/pets', 'x-mcp': value };
+            const { mcp, seen } = await setup({ access: 'read-write' }, definition, quick);
+            await expectHidden(mcp, seen, 'getPets', 'call_read_operation');
+            await expectHidden(mcp, seen, 'createPet', 'call_write_operation', newPet);
+            expect(await accessOf(mcp)).toMatchObject({ getPetById: 'read' });
+          }
+        }
+      });
+
+      test('the classify option still has the last word', async () => {
+        const definition = createDefinition();
+        definition.paths['/pets'].get['x-mcp'] = false;
+        definition.paths['/pets/{id}'].get['x-mcp'] = { hide: true };
+        const { mcp } = await setup(
+          { access: 'read-write', classify: (operation) => (operation.operationId === 'getPets' ? 'read' : undefined) },
+          definition,
+        );
+        const access = await accessOf(mcp);
+        expect(access.getPets).toBe('read');
+        expect(access.getPetById).toBeUndefined();
+      });
+
+      test('values that switch nothing off are left alone', async () => {
+        const definition = createDefinition();
+        definition['x-mcp'] = {
+          protocolVersion: '2025-06-18',
+          capabilities: { tools: true },
+          tools: [{ name: 'hide' }],
+        };
+        definition.paths['/pets'].get['x-mcp'] = { hide: false, enabled: true };
+        definition.paths['/pets'].post['x-mcp'] = true;
+        definition.paths['/pets/{id}'].get['x-mcp'] = {
+          hide: 'true',
+          enabled: 0,
+          hidden: true,
+          disabled: true,
+          skip: 1,
+        };
+        definition.paths['/pets/{id}'].put['x-mcp'] = 'maybe';
+        definition.paths['/pets/{id}'].delete['x-mcp'] = 0;
+        const { mcp } = await setup({ access: 'read-write' }, definition);
+        expect(await accessOf(mcp)).toMatchObject({
+          getPets: 'read',
+          createPet: 'write',
+          getPetById: 'read',
+          replacePet: 'write',
+          deletePetById: 'write',
+        });
+      });
+    });
+
     test('M2: the classify option overrides the definition', async () => {
       const { mcp, seen } = await setup({
         access: 'read-write',

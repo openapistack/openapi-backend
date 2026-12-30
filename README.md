@@ -487,6 +487,9 @@ paths:
         access: read # read | write | none
 ```
 
+`access: none` hides an operation from agents. So does what other tools read from the same key as off:
+`x-mcp: false`, `enabled: false`, `hide: true` and `skip: true`.
+
 Mount it the way your framework handles requests:
 
 | You have | Mount it with |
