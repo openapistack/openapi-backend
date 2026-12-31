@@ -27,6 +27,10 @@ jobs:
           - examples/serverless-framework
           - examples/aws-sam
           - examples/aws-cdk
+        include:
+          # msw 3 and vitest 5 need Node.js 22
+          - project_dir: examples/react-msw
+            node_version: "24"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -36,10 +40,10 @@ jobs:
           path: examples
       - uses: actions/setup-node@v7
         with:
-          node-version: "20"
+          node-version: ${{ matrix.node_version || '20' }}
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.8"
+          python-version: "3.12"
       - uses: aws-actions/setup-sam@v2
         if: matrix.project_dir == 'examples/aws-sam' || matrix.project_dir == 'examples/aws-cdk'
       - run: npm ci && npm run build

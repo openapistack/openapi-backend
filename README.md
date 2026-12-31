@@ -9,6 +9,7 @@ These live on the `examples` branch, separate from the library source on `main`,
 - [express](./express)
 - [express-typescript](./express-typescript)
 - [express-ts-mock](./express-ts-mock) - Mock API on Express
+- [react-msw](./react-msw) - Mock API for React tests and the browser with msw
 - [express-apikey-auth](./express-apikey-auth) - API Key auth
 - [express-jwt-auth](./express-jwt-auth) - JWT auth
 - [fastify](./fastify)
