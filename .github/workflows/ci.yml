@@ -43,7 +43,7 @@ jobs:
           node-version: ${{ matrix.node_version || '20' }}
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.8"
+          python-version: "3.12"
       - uses: aws-actions/setup-sam@v2
         if: matrix.project_dir == 'examples/aws-sam' || matrix.project_dir == 'examples/aws-cdk'
       - run: npm ci && npm run build
