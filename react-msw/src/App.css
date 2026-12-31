@@ -1,0 +1,160 @@
+:root {
+  color-scheme: light dark;
+
+  --page: light-dark(#f4f2ee, #16171b);
+  --card: light-dark(#ffffff, #1f2127);
+  --line: light-dark(#e7e3dc, #30333c);
+  --text: light-dark(#1c1b1a, #f1efeb);
+  --muted: light-dark(#75716a, #9a978f);
+  --accent: light-dark(#0f766e, #5eead4);
+  --on-accent: light-dark(#ffffff, #0b2a27);
+  --danger: light-dark(#b42318, #ff9c8f);
+  --danger-soft: light-dark(#fdeceb, #3b1d1a);
+
+  font-family: ui-rounded, 'SF Pro Rounded', system-ui, sans-serif;
+  line-height: 1.5;
+  color: var(--text);
+  background: var(--page);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: grid;
+  place-items: start center;
+  padding: clamp(1rem, 8vh, 5rem) 1rem;
+}
+
+.store {
+  width: min(100%, 26rem);
+  padding: 1.75rem;
+  border: 1px solid var(--line);
+  border-radius: 1.25rem;
+  background: var(--card);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 4%), 0 12px 32px rgb(0 0 0 / 6%);
+}
+
+header {
+  margin-bottom: 1.25rem;
+}
+
+h1 {
+  margin: 0;
+  font-size: 1.5rem;
+  letter-spacing: -0.02em;
+}
+
+header p,
+.hint {
+  margin: 0.15rem 0 0;
+  font-size: 0.875rem;
+  color: var(--muted);
+}
+
+code {
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 0.9em;
+}
+
+[role='alert'] {
+  margin: 0 0 1rem;
+  padding: 0.6rem 0.8rem;
+  border-radius: 0.6rem;
+  font-size: 0.875rem;
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+ul {
+  margin: 0 0 1.25rem;
+  padding: 0;
+  list-style: none;
+}
+
+li {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.6rem 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.avatar {
+  display: grid;
+  place-items: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: 50%;
+  font-size: 1.2rem;
+  background: var(--page);
+}
+
+.name {
+  font-weight: 600;
+}
+
+.type {
+  margin-right: auto;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+form {
+  display: flex;
+  gap: 0.5rem;
+}
+
+input,
+select,
+button {
+  font: inherit;
+  color: inherit;
+  border-radius: 0.6rem;
+}
+
+input,
+select {
+  min-width: 0;
+  padding: 0.5rem 0.7rem;
+  border: 1px solid var(--line);
+  background: var(--card);
+}
+
+input {
+  flex: 1;
+}
+
+button {
+  border: 0;
+  cursor: pointer;
+}
+
+button[type='submit'] {
+  padding: 0.5rem 0.9rem;
+  font-weight: 600;
+  color: var(--on-accent);
+  background: var(--accent);
+}
+
+li button {
+  width: 1.75rem;
+  height: 1.75rem;
+  font-size: 1.1rem;
+  line-height: 1;
+  color: var(--muted);
+  background: transparent;
+}
+
+li button:hover {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
