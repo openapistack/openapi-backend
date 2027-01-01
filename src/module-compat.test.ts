@@ -21,22 +21,35 @@ describe.skipIf(!isBuilt)('module compatibility', () => {
     const script = `
       const OpenAPIBackend = require('openapi-backend').default;
       const { OpenAPIRouter } = require('openapi-backend/router');
+      const { createTestClient } = require('openapi-backend/testing');
+      const { createMcpServer } = require('openapi-backend/mcp');
       const api = new OpenAPIBackend({ definition: ${JSON.stringify(definition)} });
-      api.init().then(() => console.log(api.router.getOperations().length, typeof OpenAPIRouter));
+      api.init().then(() =>
+        console.log(api.router.getOperations().length, typeof OpenAPIRouter, typeof createTestClient, typeof createMcpServer),
+      );
     `;
-    expect(runNode(['-e', script])).toEqual('8 function');
+    expect(runNode(['-e', script])).toEqual('8 function function function');
   });
 
   test('loads and initializes from native ESM', () => {
     const script = `
       import OpenAPIBackend, { OpenAPIBackend as Named } from 'openapi-backend';
       import { OpenAPIRouter } from 'openapi-backend/router';
+      import { createTestClient } from 'openapi-backend/testing';
+      import { createMcpServer } from 'openapi-backend/mcp';
       import { createRequire } from 'module';
       const cjs = createRequire(import.meta.url)('openapi-backend');
       const api = new OpenAPIBackend({ definition: ${JSON.stringify(definition)} });
       await api.init();
-      console.log(api.router.getOperations().length, OpenAPIBackend === Named, Named === cjs.OpenAPIBackend, typeof OpenAPIRouter);
+      console.log(
+        api.router.getOperations().length,
+        OpenAPIBackend === Named,
+        Named === cjs.OpenAPIBackend,
+        typeof OpenAPIRouter,
+        typeof createTestClient,
+        typeof createMcpServer,
+      );
     `;
-    expect(runNode(['--input-type=module', '-e', script])).toEqual('8 true true function');
+    expect(runNode(['--input-type=module', '-e', script])).toEqual('8 true true function function function');
   });
 });
