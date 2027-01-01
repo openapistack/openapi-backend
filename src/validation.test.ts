@@ -43,7 +43,6 @@ const invalidBTree = {
   value: 'not a number',
 };
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
 let circularRefDefinition: any;
 beforeAll(async () => {
   circularRefDefinition = await dereference(circularRefPath);

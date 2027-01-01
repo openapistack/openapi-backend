@@ -29,10 +29,8 @@ export type Operation<D extends Document = Document> = PickVersionElement<
   method: string;
 };
 
-/* eslint-disable @typescript-eslint/no-explicit-any */
 export type AnyRequestBody = any;
 export type UnknownParams = any;
-/* eslint-enable @typescript-eslint/no-explicit-any */
 
 export interface Request {
   method: string;

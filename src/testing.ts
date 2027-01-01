@@ -1,5 +1,4 @@
 // library code, any is fine
-/* eslint-disable @typescript-eslint/no-explicit-any */
 
 /**
  * openapi-backend/testing
@@ -764,7 +763,7 @@ function formFields(form: FormData | URLSearchParams) {
 
 function mergeRecords<T extends object>(base?: T, override?: T): T | undefined {
   if (!override) return base;
-  const merged: any = { ...(base || {}) };
+  const merged: any = { ...base };
   for (const [key, value] of Object.entries(override)) {
     if (value === undefined) delete merged[key];
     else merged[key] = value;
@@ -864,7 +863,7 @@ async function exampleRequest(
       value = exampleFromSchema(media ? media.schema : parameter.schema, required);
     }
     if (value !== noExample) {
-      generated[target] = { ...((generated[target] as object) || {}), [parameter.name]: _.cloneDeep(value) };
+      generated[target] = { ...(generated[target] as object), [parameter.name]: _.cloneDeep(value) };
     }
   }
 
