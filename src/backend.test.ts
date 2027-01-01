@@ -1086,6 +1086,87 @@ describe('OpenAPIBackend', () => {
     });
   });
 
+  describe.each([false, true])('strict response validation (quick: %s)', (quick) => {
+    const strict = { strict: true };
+    const api = new OpenAPIBackend({
+      quick,
+      definition: {
+        ...meta,
+        components: {
+          responses: {
+            Pets: { description: 'pets', content: { 'application/json': { schema: { type: 'object' } } } },
+          },
+        },
+        paths: {
+          '/pets': {
+            get: {
+              operationId: 'listPets',
+              responses: {
+                '2XX': {
+                  description: 'success',
+                  content: { 'application/json': { schema: { type: 'array', items: { type: 'string' } } } },
+                },
+                202: { $ref: '#/components/responses/Pets' },
+                204: { description: 'no content' },
+                404: { description: 'no pets' },
+              },
+            },
+            post: {
+              operationId: 'createPet',
+              responses: {
+                201: { description: 'created', content: { 'text/plain': {} } },
+                default: { description: 'other', content: { 'application/json': { schema: { type: 'object' } } } },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    beforeAll(() => api.init());
+
+    test('uses the dereferenced response for both the operation ID and the original operation', () => {
+      const operation = {
+        operationId: 'listPets',
+        path: '/pets',
+        method: 'get',
+        responses: { 202: { $ref: '#/components/responses/Pets' } },
+      };
+      for (const op of [operation.operationId, operation]) {
+        expect(api.validateResponse({}, op, 202, strict).valid).toBe(true);
+        expect(api.validateResponse([], op, 202, strict).valid).toBe(false);
+      }
+    });
+
+    test('rejects undeclared statuses only when requested', () => {
+      expect(api.validateResponse({}, 'listPets', 500).valid).toBe(true);
+      expect(api.validateResponse({}, 'listPets', 500, strict)).toMatchObject({
+        valid: false,
+        errors: [{ keyword: 'statusCode', params: { statusCode: 500 } }],
+      });
+    });
+
+    test('rejects a body for a response without content, even when a range matches', () => {
+      expect(api.validateResponse({}, 'listPets', 404).valid).toBe(true);
+      expect(api.validateResponse(false, 'listPets', 404, strict)).toMatchObject({
+        valid: false,
+        errors: [{ keyword: 'responseBody' }],
+      });
+      expect(api.validateResponse([], 'listPets', 204, strict).valid).toBe(false);
+      for (const body of [undefined, '', null]) {
+        expect(api.validateResponse(body, 'listPets', 204, strict).valid).toBe(true);
+      }
+    });
+
+    test('respects exact content declarations, status ranges and default schemas', () => {
+      expect(api.validateResponse([], 'listPets', 200, strict).valid).toBe(true);
+      expect(api.validateResponse({}, 'listPets', 200, strict).valid).toBe(false);
+      expect(api.validateResponse('ok', 'createPet', 201, strict).valid).toBe(true);
+      expect(api.validateResponse({}, 'createPet', 400, strict).valid).toBe(true);
+      expect(api.validateResponse([], 'createPet', 400, strict).valid).toBe(false);
+    });
+  });
+
   describe('.mockResponseForOperation', () => {
     const exampleGarfield = {
       id: 1,

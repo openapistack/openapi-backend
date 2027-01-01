@@ -844,12 +844,18 @@ export class OpenAPIBackend<D extends Document = Document> {
    *
    * @param {*} res - response to validate
    * @param {(Operation<D> | string)} [operation]
-   * @param {number} status
+   * @param {number} [statusCode]
+   * @param {boolean} [opts.strict] - Reject undeclared statuses and bodies for responses without content.
    * @returns {ValidationStatus}
    * @memberof OpenAPIBackend
    */
-  public validateResponse(res: any, operation: Operation<D> | string, statusCode?: number): ValidationResult {
-    return this.validator.validateResponse(res, operation, statusCode);
+  public validateResponse(
+    res: any,
+    operation: Operation<D> | string,
+    statusCode?: number,
+    opts?: { strict?: boolean },
+  ): ValidationResult {
+    return this.validator.validateResponse(res, operation, statusCode, opts);
   }
 
   /**

@@ -287,6 +287,12 @@ api.register({
 });
 ```
 
+Pass a status code and `{ strict: true }` to reject undocumented responses, for example
+`api.validateResponse(body, 'getPets', 200, { strict: true })`. An exact status takes precedence over a range
+such as `2XX`, then `default`. A response with no declared content accepts only `undefined`, `null`, or an empty string.
+Declaring content without a JSON schema does not require an empty body. Without the option, validation stays permissive
+for undocumented statuses. Calls without a status code are unchanged.
+
 It's also possible to validate the response headers using [`validateResponseHeaders`](https://github.com/openapistack/openapi-backend/blob/main/DOCS.md#validateresponseheadersheaders-operation-opts).
 
 ```javascript
