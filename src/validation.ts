@@ -28,6 +28,9 @@ const schemaValueKeys = new Set([
 ]);
 const schemaMapKeys = new Set(['$defs', 'definitions', 'dependentSchemas', 'patternProperties', 'properties']);
 const schemaArrayKeys = new Set(['allOf', 'anyOf', 'oneOf', 'prefixItems']);
+// Cap total inlined nodes for repeated non-cyclic schemas so common $ref reuse
+// keeps field-specific schemaPath values without expanding deep schema DAGs exponentially.
+const maxInlinedSchemaNodes = 256;
 
 /**
  * The output object for validationRequest. Contains the results for validation
@@ -542,6 +545,19 @@ export class OpenAPIValidator<D extends Document = Document> {
   private static decycle(object: any): any {
     const ancestors = new WeakMap<object, string>();
     const schemaPaths = new WeakMap<object, string>();
+    let inlinedNodes = 0;
+
+    const isCloneableObject = (value: any): value is object =>
+      typeof value === 'object' &&
+      value !== null &&
+      !(value instanceof Boolean) &&
+      !(value instanceof Date) &&
+      !(value instanceof Number) &&
+      !(value instanceof RegExp) &&
+      !(value instanceof String);
+
+    const hasSchemaIdentifier = (value: any): boolean =>
+      typeof value.$id === 'string' || typeof value.$anchor === 'string' || typeof value.$dynamicAnchor === 'string';
 
     const childContext = (key: string, value: any): DecycleContext => {
       if (schemaValueKeys.has(key)) return 'schema';
@@ -552,29 +568,76 @@ export class OpenAPIValidator<D extends Document = Document> {
       return 'data';
     };
 
-    const derez = (value: any, path: string, context: DecycleContext): any => {
-      if (
-        typeof value !== 'object' ||
-        value === null ||
-        value instanceof Boolean ||
-        value instanceof Date ||
-        value instanceof Number ||
-        value instanceof RegExp ||
-        value instanceof String
-      ) {
+    const nextContext = (context: DecycleContext, key: string, value: any): DecycleContext => {
+      if (context === 'schema') return childContext(key, value);
+      if (context === 'schemaMap' || context === 'schemaArray') return 'schema';
+      if (context === 'dependencies') return Array.isArray(value) ? 'data' : 'schema';
+      return 'data';
+    };
+
+    // Returns the expanded node count when a repeated schema can be safely cloned inline
+    // (no cycles, no $id/$anchor/$dynamicAnchor, and within `limit`), or -1 otherwise.
+    const measureInlineSize = (root: object, limit: number): number => {
+      let count = 0;
+      const stack = new Set<object>();
+
+      const visit = (value: any, context: DecycleContext): boolean => {
+        if (!isCloneableObject(value)) return true;
+        if (stack.has(value)) return false;
+        if (context === 'schema' && hasSchemaIdentifier(value)) return false;
+        if (++count > limit) return false;
+
+        stack.add(value);
+        if (Array.isArray(value)) {
+          const elementContext: DecycleContext = context === 'schemaArray' ? 'schema' : 'data';
+          for (const element of value) {
+            if (!visit(element, elementContext)) {
+              stack.delete(value);
+              return false;
+            }
+          }
+        } else {
+          for (const name of Object.keys(value)) {
+            if (!visit(value[name], nextContext(context, name, value[name]))) {
+              stack.delete(value);
+              return false;
+            }
+          }
+        }
+        stack.delete(value);
+        return true;
+      };
+
+      return visit(root, 'schema') ? count : -1;
+    };
+
+    const derez = (value: any, path: string, context: DecycleContext, inlining: boolean): any => {
+      if (!isCloneableObject(value)) {
         return value;
+      }
+
+      const ancestorPath = ancestors.get(value);
+      if (ancestorPath !== undefined) {
+        return { $ref: ancestorPath };
       }
 
       if (context === 'schema') {
         const schemaPath = schemaPaths.get(value);
         if (schemaPath !== undefined) {
-          return { $ref: schemaPath };
-        }
-        schemaPaths.set(value, path);
-      } else {
-        const ancestorPath = ancestors.get(value);
-        if (ancestorPath !== undefined) {
-          return { $ref: ancestorPath };
+          if (hasSchemaIdentifier(value)) {
+            return { $ref: schemaPath };
+          }
+          if (!inlining) {
+            const remaining = maxInlinedSchemaNodes - inlinedNodes;
+            const size = remaining > 0 ? measureInlineSize(value, remaining) : -1;
+            if (size === -1) {
+              return { $ref: schemaPath };
+            }
+            inlinedNodes += size;
+            inlining = true;
+          }
+        } else {
+          schemaPaths.set(value, path);
         }
       }
 
@@ -583,19 +646,11 @@ export class OpenAPIValidator<D extends Document = Document> {
       let nu: any;
       if (Array.isArray(value)) {
         const elementContext: DecycleContext = context === 'schemaArray' ? 'schema' : 'data';
-        nu = value.map((element, i) => derez(element, path + '/' + i, elementContext));
+        nu = value.map((element, i) => derez(element, path + '/' + i, elementContext, inlining));
       } else {
         nu = {};
         Object.keys(value).forEach((name) => {
-          let contextForChild: DecycleContext = 'data';
-          if (context === 'schema') {
-            contextForChild = childContext(name, value[name]);
-          } else if (context === 'schemaMap' || context === 'schemaArray') {
-            contextForChild = 'schema';
-          } else if (context === 'dependencies') {
-            contextForChild = Array.isArray(value[name]) ? 'data' : 'schema';
-          }
-          nu[name] = derez(value[name], path + '/' + name, contextForChild);
+          nu[name] = derez(value[name], path + '/' + name, nextContext(context, name, value[name]), inlining);
         });
       }
 
@@ -603,7 +658,7 @@ export class OpenAPIValidator<D extends Document = Document> {
       return nu;
     };
 
-    return derez(object, '#', 'schema');
+    return derez(object, '#', 'schema', false);
   }
 
   /**
@@ -705,8 +760,7 @@ export class OpenAPIValidator<D extends Document = Document> {
         target.properties = target.properties || {};
 
         const paramSchema = param.schema as
-          | PickVersionElement<D, OpenAPIV3.SchemaObject, OpenAPIV3_1.SchemaObject>
-          | undefined;
+          PickVersionElement<D, OpenAPIV3.SchemaObject, OpenAPIV3_1.SchemaObject> | undefined;
 
         // Assign the target schema's additionalProperties to the param schema's additionalProperties if the param's additionalProperties is set.
         // This is to support free-form query params where `additionalProperties` is an object.

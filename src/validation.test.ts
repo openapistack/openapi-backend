@@ -2167,5 +2167,155 @@ describe('OpenAPIValidator', () => {
 
       expect(() => OpenAPIValidator.compileSchema(new Ajv({ strict: false }), schema)).not.toThrow();
     });
+
+    test('preserves shared schema objects containing a nested $id schema', () => {
+      const inner = {
+        $id: 'https://example.test/nested-shared-schema',
+        type: 'string',
+      };
+      const outer = {
+        type: 'object',
+        properties: { inner },
+      };
+      const schema = {
+        type: 'object',
+        properties: { first: outer, second: outer },
+      };
+
+      expect(() => OpenAPIValidator.compileSchema(new Ajv({ strict: false }), schema)).not.toThrow();
+    });
+
+    test('bounds expansion for deeply shared schema DAGs', () => {
+      let dag: Record<string, unknown> = { type: 'string' };
+      for (let i = 0; i < 20; i++) {
+        dag = {
+          type: 'object',
+          properties: { a: dag, b: dag },
+        };
+      }
+
+      const validate = OpenAPIValidator.compileSchema(new Ajv({ strict: false }), dag);
+      expect(typeof validate).toBe('function');
+    });
+
+    test('reports field-specific schemaPath for repeated $ref schemas in requestBody', async () => {
+      const rawDefinition = {
+        openapi: '3.0.3',
+        info: { title: 'Test', version: '1.0.0' },
+        paths: {
+          '/enterData': {
+            post: {
+              operationId: 'enterData',
+              requestBody: {
+                required: true,
+                content: {
+                  'application/json': {
+                    schema: { $ref: '#/components/schemas/EnterDataPayload' },
+                  },
+                },
+              },
+              responses: { '200': { description: 'ok' } },
+            },
+          },
+        },
+        components: {
+          schemas: {
+            EnterDataPayload: {
+              type: 'object',
+              properties: {
+                distance: { $ref: '#/components/schemas/Datum' },
+                weight: { $ref: '#/components/schemas/Datum' },
+                temperature: { $ref: '#/components/schemas/Datum' },
+              },
+            },
+            Unit: {
+              type: 'string',
+              enum: ['FEET', 'METERS', 'MILES', 'POUNDS', 'DEGREES_FAHRENHEIT'],
+            },
+            Datum: {
+              type: 'object',
+              required: ['value', 'unit'],
+              properties: {
+                value: { type: 'number' },
+                unit: { $ref: '#/components/schemas/Unit' },
+              },
+            },
+          },
+        },
+      };
+
+      const definition = (await dereference(rawDefinition)) as OpenAPIV3_1.Document;
+      const singleValidator = new OpenAPIValidator({ definition });
+      const singleResult = singleValidator.validateRequest({
+        method: 'POST',
+        path: '/enterData',
+        headers: { 'content-type': 'application/json' },
+        body: {
+          distance: { value: 10, unit: 'MILES' },
+          weight: { value: 'one-hundred-fifty', unit: 'POUNDS' },
+          temperature: { value: 85, unit: 'DEGREES_FAHRENHEIT' },
+        },
+      });
+
+      expect(singleResult.valid).toBe(false);
+      expect(singleResult.errors).toHaveLength(1);
+      expect(singleResult.errors).toEqual([
+        expect.objectContaining({
+          message: 'must be number',
+          instancePath: '/requestBody/weight/value',
+          schemaPath: '#/properties/requestBody/properties/weight/properties/value/type',
+        }),
+      ]);
+
+      const nestedRefResult = singleValidator.validateRequest({
+        method: 'POST',
+        path: '/enterData',
+        headers: { 'content-type': 'application/json' },
+        body: {
+          distance: { value: 10, unit: 'MILES' },
+          weight: { value: 150, unit: 'POUNDS' },
+          temperature: { value: 85, unit: 'INVALID' },
+        },
+      });
+
+      expect(nestedRefResult.valid).toBe(false);
+      expect(nestedRefResult.errors).toHaveLength(1);
+      expect(nestedRefResult.errors).toEqual([
+        expect.objectContaining({
+          keyword: 'enum',
+          instancePath: '/requestBody/temperature/unit',
+          schemaPath: '#/properties/requestBody/properties/temperature/properties/unit/enum',
+        }),
+      ]);
+
+      const multiValidator = new OpenAPIValidator({ definition, ajvOpts: { allErrors: true } });
+      const multiResult = multiValidator.validateRequest({
+        method: 'POST',
+        path: '/enterData',
+        headers: { 'content-type': 'application/json' },
+        body: {
+          distance: { value: 10, unit: 'MILES' },
+          weight: { value: 'one-hundred-fifty', unit: 'POUNDS' },
+          temperature: { value: 'eighty-five', unit: 'DEGREES_FAHRENHEIT' },
+        },
+      });
+
+      expect(multiResult.valid).toBe(false);
+      expect(multiResult.errors).toHaveLength(2);
+      expect(multiResult.errors).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            message: 'must be number',
+            instancePath: '/requestBody/weight/value',
+            schemaPath: '#/properties/requestBody/properties/weight/properties/value/type',
+          }),
+          expect.objectContaining({
+            message: 'must be number',
+            instancePath: '/requestBody/temperature/value',
+            schemaPath: '#/properties/requestBody/properties/temperature/properties/value/type',
+          }),
+        ]),
+      );
+    });
   });
 });
