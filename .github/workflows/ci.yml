@@ -6,7 +6,6 @@ on:
     branches: ["examples"]
 
 permissions:
-  id-token: write # Required for OIDC
   contents: read
 
 jobs:
