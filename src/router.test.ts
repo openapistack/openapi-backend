@@ -521,6 +521,185 @@ describe('OpenAPIRouter', () => {
       expect(parsed.params).toEqual({ ids: 'a,b' });
       expect(parsed.headers).toEqual({ ...headers, 'x-tags': 'a,b' });
     });
+
+    describe('exploded form object query parameters', () => {
+      const idObjectParam: OpenAPIV3_1.ParameterObject = {
+        in: 'query',
+        name: 'id',
+        style: 'form',
+        explode: true,
+        schema: {
+          type: 'object',
+          properties: {
+            role: { type: 'string' },
+            firstName: { type: 'string' },
+          },
+        },
+      };
+
+      test('groups top-level query keys under parameter name when style=form, explode=true', () => {
+        const operation = { ...api.getOperation('getPets')!, parameters: [idObjectParam] };
+        const parsed = api.parseRequest({ path: '/pets?role=admin&firstName=Alex', method: 'get', headers }, operation);
+        expect(parsed.query).toEqual({ id: { role: 'admin', firstName: 'Alex' } });
+      });
+
+      test('groups top-level query keys when style and explode are omitted (OpenAPI default)', () => {
+        const defaultParam: OpenAPIV3_1.ParameterObject = {
+          in: 'query',
+          name: 'id',
+          schema: idObjectParam.schema,
+        };
+        const operation = { ...api.getOperation('getPets')!, parameters: [defaultParam] };
+        const rawQuery = { role: 'admin', firstName: 'Alex' };
+        const parsed = api.parseRequest({ path: '/pets', query: rawQuery, method: 'get', headers }, operation);
+        expect(parsed.query).toEqual({ id: { role: 'admin', firstName: 'Alex' } });
+        expect(rawQuery).toEqual({ role: 'admin', firstName: 'Alex' });
+      });
+
+      test('preserves empty string and falsy values and skips undefined properties', () => {
+        const operation = {
+          ...api.getOperation('getPets')!,
+          parameters: [
+            {
+              in: 'query',
+              name: 'filter',
+              schema: {
+                type: 'object',
+                properties: {
+                  role: { type: 'string' },
+                  count: { type: 'integer' },
+                  active: { type: 'boolean' },
+                  missing: { type: 'string' },
+                },
+              },
+            },
+          ],
+        } as any;
+        const parsed = api.parseRequest(
+          {
+            path: '/pets',
+            query: { role: '', count: 0, active: false, missing: undefined } as any,
+            method: 'get',
+            headers,
+          },
+          operation,
+        );
+        expect(parsed.query).toEqual({ filter: { role: '', count: 0, active: false } });
+      });
+
+      test('gives explicit query parameters precedence over exploded object properties', () => {
+        const roleParam: OpenAPIV3_1.ParameterObject = {
+          in: 'query',
+          name: 'role',
+          schema: { type: 'string' },
+        };
+        const operation = { ...api.getOperation('getPets')!, parameters: [idObjectParam, roleParam] };
+        const parsed = api.parseRequest({ path: '/pets?role=admin&firstName=Alex', method: 'get', headers }, operation);
+        expect(parsed.query).toEqual({ role: 'admin', id: { firstName: 'Alex' } });
+      });
+
+      test('does not overwrite a query object that already has the parameter name', () => {
+        const operation = { ...api.getOperation('getPets')!, parameters: [idObjectParam] };
+        const grouped = api.parseRequest(
+          { path: '/pets', query: { id: { role: 'admin' } } as any, method: 'get', headers },
+          operation,
+        );
+        expect(grouped.query).toEqual({ id: { role: 'admin' } });
+
+        const conflicting = api.parseRequest({ path: '/pets?id=raw&role=admin', method: 'get', headers }, operation);
+        expect(conflicting.query).toEqual({ id: 'raw', role: 'admin' });
+      });
+
+      test('first exploded object parameter wins on colliding property names', () => {
+        const operation = {
+          ...api.getOperation('getPets')!,
+          parameters: [
+            { in: 'query', name: 'first', schema: { type: 'object', properties: { role: { type: 'string' } } } },
+            {
+              in: 'query',
+              name: 'second',
+              schema: { type: 'object', properties: { role: { type: 'string' }, team: { type: 'string' } } },
+            },
+          ],
+        } as any;
+        const parsed = api.parseRequest({ path: '/pets?role=admin&team=core', method: 'get', headers }, operation);
+        expect(parsed.query).toEqual({ first: { role: 'admin' }, second: { team: 'core' } });
+      });
+
+      test('leaves explode: false, deepObject, content, and free-form object params unchanged', () => {
+        const nonExploded = { ...idObjectParam, explode: false };
+        const deepObject = { ...idObjectParam, style: 'deepObject' as const };
+        const jsonContent = {
+          in: 'query' as const,
+          name: 'id',
+          content: { 'application/json': { schema: idObjectParam.schema } },
+        };
+        const freeForm = {
+          in: 'query' as const,
+          name: 'id',
+          style: 'form' as const,
+          explode: true,
+          schema: { type: 'object' as const, additionalProperties: { type: 'string' as const } },
+        };
+
+        for (const param of [nonExploded, deepObject, jsonContent, freeForm]) {
+          const operation = { ...api.getOperation('getPets')!, parameters: [param] };
+          const parsed = api.parseRequest(
+            { path: '/pets?role=admin&firstName=Alex', method: 'get', headers },
+            operation,
+          );
+          expect(parsed.query).toEqual({ role: 'admin', firstName: 'Alex' });
+        }
+      });
+
+      test('ignores prototype pollution keys in exploded object parameters', () => {
+        const unsafeProps = JSON.parse(
+          '{"role":{"type":"string"},"__proto__":{"type":"object"},"constructor":{"type":"string"},"prototype":{"type":"string"}}',
+        );
+        const operation = {
+          ...api.getOperation('getPets')!,
+          parameters: [{ in: 'query', name: 'id', schema: { type: 'object', properties: unsafeProps } }],
+        } as any;
+        const maliciousQuery = JSON.parse(
+          '{"role":"admin","__proto__":{"polluted":true},"constructor":"bad","prototype":"bad"}',
+        );
+        const parsed = api.parseRequest({ path: '/pets', query: maliciousQuery, method: 'get', headers }, operation);
+        expect(parsed.query.id).toEqual({ role: 'admin' });
+        expect(({} as any).polluted).toBeUndefined();
+        expect(Object.prototype.hasOwnProperty.call(parsed.query.id, 'constructor')).toBe(false);
+        expect(Object.prototype.hasOwnProperty.call(parsed.query.id, 'prototype')).toBe(false);
+      });
+
+      test('handles null query without throwing', () => {
+        const operation = { ...api.getOperation('getPets')!, parameters: [idObjectParam] };
+        const parsed = api.parseRequest({ path: '/pets', query: null as any, method: 'get', headers }, operation);
+        expect(parsed.query).toBeNull();
+      });
+
+      test('operation-level parameter overrides path-level exploded object parameter', () => {
+        const overrideApi = new OpenAPIRouter({
+          definition: {
+            openapi: '3.0.0',
+            info: { title: 'api', version: '1.0.0' },
+            paths: {
+              '/users': {
+                parameters: [idObjectParam],
+                get: {
+                  operationId: 'getUsers',
+                  responses,
+                  parameters: [{ ...idObjectParam, explode: false }],
+                },
+              },
+            },
+          },
+        });
+        const parsed = overrideApi.parseRequest(
+          { path: '/users?role=admin&firstName=Alex', method: 'get', headers },
+          overrideApi.getOperation('getUsers'),
+        );
+        expect(parsed.query).toEqual({ role: 'admin', firstName: 'Alex' });
+      });
+    });
   });
 
   describe('.getOperations', () => {
