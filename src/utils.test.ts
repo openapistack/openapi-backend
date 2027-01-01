@@ -185,4 +185,24 @@ describe('OpenAPIUtils', () => {
       expect(value.res).toEqual('305');
     });
   });
+
+  describe('.serializeSimple', () => {
+    test('serializes primitives as strings', async () => {
+      expect(OpenAPIUtils.serializeSimple('abc')).toEqual('abc');
+      expect(OpenAPIUtils.serializeSimple(100)).toEqual('100');
+      expect(OpenAPIUtils.serializeSimple(false)).toEqual('false');
+    });
+
+    test('serializes arrays as comma separated values', async () => {
+      expect(OpenAPIUtils.serializeSimple(['a', 'b', 1])).toEqual('a,b,1');
+    });
+
+    test('serializes objects as comma separated keys and values', async () => {
+      expect(OpenAPIUtils.serializeSimple({ role: 'admin', id: 1 })).toEqual('role,admin,id,1');
+    });
+
+    test('serializes exploded objects as key=value pairs', async () => {
+      expect(OpenAPIUtils.serializeSimple({ role: 'admin', id: 1 }, true)).toEqual('role=admin,id=1');
+    });
+  });
 });

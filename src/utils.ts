@@ -97,4 +97,27 @@ export default class OpenAPIUtils {
     }
     return operation.operationId;
   }
+
+  /**
+   * Serializes a value with the simple style used by headers.
+   * Arrays and objects are serialized as comma separated values, e.g. { role: 'admin' } => 'role,admin',
+   * or 'role=admin' when exploded.
+   * @param {*} value The value to serialize.
+   * @param {boolean} explode Whether object properties are serialized as key=value pairs.
+   * @returns {string} The serialized value.
+   */
+  public static serializeSimple(value: unknown, explode = false): string {
+    if (Array.isArray(value)) {
+      return value.map((item) => OpenAPIUtils.serializeSimple(item)).join(',');
+    }
+    if (_.isPlainObject(value)) {
+      const entries = Object.entries(value as object);
+      return explode
+        ? entries.map(([key, val]) => `${key}=${OpenAPIUtils.serializeSimple(val)}`).join(',')
+        : _.flatten(entries)
+            .map((item) => OpenAPIUtils.serializeSimple(item))
+            .join(',');
+    }
+    return String(value);
+  }
 }
