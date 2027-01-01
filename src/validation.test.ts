@@ -1013,6 +1013,16 @@ describe.each([{}, { lazyCompileValidators: true }])('OpenAPIValidator with opts
                 201: {
                   description: 'created pet',
                 },
+                202: {
+                  description: 'forbidden response',
+                  // @ts-expect-error openapi-types omits boolean schemas supported in OpenAPI 3.1.
+                  content: { 'application/json': { schema: false } },
+                },
+                203: {
+                  description: 'unconstrained response',
+                  // @ts-expect-error openapi-types omits boolean schemas supported in OpenAPI 3.1.
+                  content: { 'application/json': { schema: true } },
+                },
               },
             },
           },
@@ -1081,6 +1091,13 @@ describe.each([{}, { lazyCompileValidators: true }])('OpenAPIValidator with opts
         },
       },
       ...constructorOpts,
+    });
+
+    test('strict response validation respects boolean JSON schemas', () => {
+      for (const body of [null, 0, false, '', {}]) {
+        expect(validator.validateResponse(body, 'createPet', 202, { strict: true }).valid).toBe(false);
+        expect(validator.validateResponse(body, 'createPet', 203, { strict: true }).valid).toBe(true);
+      }
     });
 
     test('passes validation with valid 200 response object and operationId getPetById', async () => {

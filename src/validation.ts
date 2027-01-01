@@ -412,9 +412,18 @@ export class OpenAPIValidator<D extends Document = Document> {
       if (opts?.strict) {
         // The validator map omits responses without a JSON schema. Match the declaration first
         // so an exact response without a schema cannot inherit a range or default validator.
-        const responses = op.responses ?? this.router.getOperation(operationId)?.responses ?? {};
-        const response = OpenAPIUtils.findStatusCodeMatch(statusCode, responses);
-        if (!response || (_.isEmpty(response.content) && res != null && res !== '')) {
+        const registered = typeof operation === 'string' ? op : this.router.getOperation(operationId);
+        const response = OpenAPIUtils.findStatusCodeMatch(statusCode, registered?.responses ?? op.responses ?? {});
+        const schema = response?.content?.['application/json']?.schema;
+        let message: string | undefined;
+        if (!response) {
+          message = `Response status ${statusCode} is not declared`;
+        } else if (schema === false) {
+          message = `Response ${statusCode} cannot satisfy a false schema`;
+        } else if (_.isEmpty(response.content) && res != null && res !== '') {
+          message = `Response ${statusCode} must have an empty body`;
+        }
+        if (message) {
           return {
             valid: false,
             errors: [
@@ -423,14 +432,12 @@ export class OpenAPIValidator<D extends Document = Document> {
                 instancePath: '',
                 schemaPath: '#/responses',
                 params: { statusCode },
-                message: response
-                  ? `Response ${statusCode} must have an empty body`
-                  : `Response status ${statusCode} is not declared`,
+                message,
               },
             ],
           };
         }
-        if (!response.content?.['application/json']?.schema) {
+        if (schema === undefined) {
           return { valid: true, errors: null };
         }
       }
