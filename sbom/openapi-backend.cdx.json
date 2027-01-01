@@ -3,9 +3,9 @@
   "bomFormat": "CycloneDX",
   "specVersion": "1.7",
   "version": 1,
-  "serialNumber": "urn:uuid:6af8fe12-562b-4149-ba4f-16f812583b15",
+  "serialNumber": "urn:uuid:c1b5f3a8-0ee8-468f-a533-728c3c875a54",
   "metadata": {
-    "timestamp": "2027-01-01T06:28:53.785Z",
+    "timestamp": "2027-01-01T06:33:16.406Z",
     "tools": {
       "components": [
         {
@@ -717,8 +717,8 @@
     {
       "type": "library",
       "name": "js-yaml",
-      "version": "5.4.2",
-      "bom-ref": "openapi-backend@5.26.1|js-yaml@5.4.2",
+      "version": "5.6.2",
+      "bom-ref": "openapi-backend@5.26.1|js-yaml@5.6.2",
       "author": "Vladimir Zapparov",
       "description": "YAML 1.2 parser and serializer",
       "licenses": [
@@ -729,7 +729,7 @@
           }
         }
       ],
-      "purl": "pkg:npm/js-yaml@5.4.2",
+      "purl": "pkg:npm/js-yaml@5.6.2",
       "externalReferences": [
         {
           "url": "git+https://github.com/nodeca/js-yaml.git",
@@ -747,12 +747,12 @@
           "comment": "as detected from PackageJson property \"bugs.url\""
         },
         {
-          "url": "https://registry.npmjs.org/js-yaml/-/js-yaml-5.4.2.tgz",
+          "url": "https://registry.npmjs.org/js-yaml/-/js-yaml-5.6.2.tgz",
           "type": "distribution",
           "hashes": [
             {
               "alg": "SHA-512",
-              "content": "9be6aabbe2f03b53bab08a2969f8fc1d4565e5a6b0213c1941eff21e93022a369605a03f774ec1fd074c6f7e76f5111fb6253e44c3072f7565b30de138deef5a"
+              "content": "b1d448d655fd09c1764c66c6060a73cbb038f8807038a56d6ac3e65ee53f2ffbeb5b6209001812529b19bb4f8dd4ea124ac2206ab58b685091ed5bea42fdbfe7"
             }
           ],
           "comment": "as detected from npm-ls property \"resolved\" and property \"integrity\""
@@ -762,6 +762,58 @@
         {
           "name": "cdx:npm:package:path",
           "value": "node_modules/js-yaml"
+        }
+      ],
+      "components": [
+        {
+          "type": "library",
+          "name": "argparse",
+          "version": "3.0.5",
+          "bom-ref": "openapi-backend@5.26.1|js-yaml@5.6.2|argparse@3.0.5",
+          "description": "CLI arguments parser. Native port of python's argparse.",
+          "licenses": [
+            {
+              "license": {
+                "id": "PSF-2.0",
+                "acknowledgement": "declared"
+              }
+            }
+          ],
+          "purl": "pkg:npm/argparse@3.0.5",
+          "externalReferences": [
+            {
+              "url": "git+https://github.com/nodeca/argparse.git",
+              "type": "vcs",
+              "comment": "as detected from PackageJson property \"repository.url\""
+            },
+            {
+              "url": "https://github.com/nodeca/argparse#readme",
+              "type": "website",
+              "comment": "as detected from PackageJson property \"homepage\""
+            },
+            {
+              "url": "https://github.com/nodeca/argparse/issues",
+              "type": "issue-tracker",
+              "comment": "as detected from PackageJson property \"bugs.url\""
+            },
+            {
+              "url": "https://registry.npmjs.org/argparse/-/argparse-3.0.5.tgz",
+              "type": "distribution",
+              "hashes": [
+                {
+                  "alg": "SHA-512",
+                  "content": "535757872264a736b53495ccc957c24d6b442daa374c5c5bf015b4eb401db0714d08eb5f4713c2081f6f413b61bc0249bfb59d497d7014173aaf8ff2ff37a2cb"
+                }
+              ],
+              "comment": "as detected from npm-ls property \"resolved\" and property \"integrity\""
+            }
+          ],
+          "properties": [
+            {
+              "name": "cdx:npm:package:path",
+              "value": "node_modules/js-yaml/node_modules/argparse"
+            }
+          ]
         }
       ]
     },
@@ -1236,56 +1288,6 @@
         {
           "name": "cdx:npm:package:path",
           "value": "node_modules/side-channel"
-        }
-      ]
-    },
-    {
-      "type": "library",
-      "name": "argparse",
-      "version": "2.0.1",
-      "bom-ref": "openapi-backend@5.26.1|argparse@2.0.1",
-      "description": "CLI arguments parser. Native port of python's argparse.",
-      "licenses": [
-        {
-          "license": {
-            "id": "Python-2.0",
-            "acknowledgement": "declared"
-          }
-        }
-      ],
-      "purl": "pkg:npm/argparse@2.0.1",
-      "externalReferences": [
-        {
-          "url": "git+https://github.com/nodeca/argparse.git",
-          "type": "vcs",
-          "comment": "as detected from PackageJson property \"repository.url\""
-        },
-        {
-          "url": "https://github.com/nodeca/argparse#readme",
-          "type": "website",
-          "comment": "as detected from PackageJson property \"homepage\""
-        },
-        {
-          "url": "https://github.com/nodeca/argparse/issues",
-          "type": "issue-tracker",
-          "comment": "as detected from PackageJson property \"bugs.url\""
-        },
-        {
-          "url": "https://registry.npmjs.org/argparse/-/argparse-2.0.1.tgz",
-          "type": "distribution",
-          "hashes": [
-            {
-              "alg": "SHA-512",
-              "content": "f3ef56a9e6db173a57f4e47e59ae8edbd6ac22881e44ccdc1ad00835da4c1c7c80835d1fd3969215505b704a867ff3d7c35123019faadbf6c4060dc3beeacadd"
-            }
-          ],
-          "comment": "as detected from npm-ls property \"resolved\" and property \"integrity\""
-        }
-      ],
-      "properties": [
-        {
-          "name": "cdx:npm:package:path",
-          "value": "node_modules/argparse"
         }
       ]
     },
@@ -2186,7 +2188,7 @@
       "ref": "openapi-backend@5.26.1|@apidevtools/json-schema-ref-parser@16.0.3",
       "dependsOn": [
         "openapi-backend@5.26.1|@types/json-schema@7.0.15",
-        "openapi-backend@5.26.1|js-yaml@5.4.2",
+        "openapi-backend@5.26.1|js-yaml@5.6.2",
         "openapi-backend@5.26.1|undici@8.12.3"
       ]
     },
@@ -2240,10 +2242,13 @@
       "ref": "openapi-backend@5.26.1|@types/json-schema@7.0.15"
     },
     {
-      "ref": "openapi-backend@5.26.1|js-yaml@5.4.2",
+      "ref": "openapi-backend@5.26.1|js-yaml@5.6.2",
       "dependsOn": [
-        "openapi-backend@5.26.1|argparse@2.0.1"
+        "openapi-backend@5.26.1|js-yaml@5.6.2|argparse@3.0.5"
       ]
+    },
+    {
+      "ref": "openapi-backend@5.26.1|js-yaml@5.6.2|argparse@3.0.5"
     },
     {
       "ref": "openapi-backend@5.26.1|undici@8.12.3"
@@ -2281,9 +2286,6 @@
         "openapi-backend@5.26.1|side-channel-map@1.0.1",
         "openapi-backend@5.26.1|side-channel-weakmap@1.0.2"
       ]
-    },
-    {
-      "ref": "openapi-backend@5.26.1|argparse@2.0.1"
     },
     {
       "ref": "openapi-backend@5.26.1|es-errors@1.3.0"
