@@ -1,5 +1,4 @@
 // library code, any is fine
-/* eslint-disable @typescript-eslint/no-explicit-any */
 
 import * as _ from 'lodash';
 import Ajv, { Options as AjvOpts, ErrorObject, FormatDefinition, ValidateFunction } from 'ajv';
@@ -178,7 +177,7 @@ export class OpenAPIValidator<D extends Document = Document> {
     this.definition = opts.definition;
     this.ajvOpts = {
       strict: false,
-      ...(opts.ajvOpts || {}),
+      ...opts.ajvOpts,
     };
 
     this.customizeAjv = opts.customizeAjv;

@@ -1,5 +1,4 @@
 // library code, any is fine
-/* eslint-disable @typescript-eslint/no-explicit-any */
 
 import * as _ from 'lodash';
 import type { Options as AjvOpts } from 'ajv';

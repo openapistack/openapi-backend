@@ -1,4 +1,3 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
 
 import * as http from 'http';
 import type { AddressInfo } from 'net';
